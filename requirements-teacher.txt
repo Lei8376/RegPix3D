@@ -1,0 +1,26 @@
+# Install matching CUDA PyTorch and torchvision wheels before this file.
+numpy==2.2.6
+scipy==1.15.3
+pillow==12.1.0
+matplotlib==3.10.8
+pandas
+timm==1.0.24
+torchmetrics==0.11.4
+open-clip-torch==2.0.2
+fvcore==0.1.5.post20221221
+iopath
+omegaconf==2.3.0
+hydra-core==1.3.8
+transformers==4.44.2
+einops
+ftfy
+regex
+opencv-python
+pycocotools
+nltk
+yacs
+termcolor
+tabulate
+tqdm
+cloudpickle
+git+https://github.com/openai/CLIP.git
