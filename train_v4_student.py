@@ -40,10 +40,13 @@ def wait_for_teacher(args, scenes):
             plan = json.loads((export / 'plan.json').read_text())
             targets = json.loads((args.targets / 'summary.json').read_text())
             adapter = args.inputs / 'inputs/joint-projection.npz'
+            recipe = teacher.get('recipe')
             if (list(scenes) != plan['scenes'] or set(targets) != set(scenes)
                     or teacher.get('completed') != len(scenes) or metrics.get('scenes') != len(scenes)
                     or teacher.get('evaluated') != len(scenes)
                     or metrics.get('split') != 'official train, pseudo-target evaluation'
+                    or (recipe is not None and (metrics.get('recipe') != recipe or plan.get('estimator') != recipe
+                                                or any(row.get('recipe') != recipe for row in targets.values())))
                     or sha256(adapter.read_bytes()).hexdigest() != plan['calibration_sha256']):
                 raise ValueError('Completed export does not match the full V4 student inputs')
             return

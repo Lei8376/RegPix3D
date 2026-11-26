@@ -5,6 +5,7 @@ from collections import Counter
 import csv
 import fcntl
 from hashlib import sha256
+import gc
 import json
 from pathlib import Path
 import shutil
@@ -23,6 +24,7 @@ from project_paths import V3_ROOT, V4_ROOT
 from prepare_v4_evidence_stream import capture, make_target, train_mesh_candidates
 from sonata_full_data import DATASET, ROOT, ThermalGuard, save_json, split_lists
 from sonata_teacher_readout import confusion, label_maps, metrics, train_ground_truth
+from v4_selected_semantics import TARGET_RECIPE
 
 
 GIB = 2**30
@@ -47,7 +49,7 @@ def vertex_count(path):
 
 
 def status(args, phase, **other):
-    save_json(args.out / 'status.json', dict(phase=phase, **other))
+    save_json(args.out / 'status.json', dict(recipe=TARGET_RECIPE, phase=phase, **other))
 
 
 def storage_plan(args, scenes, adapter):
@@ -59,7 +61,7 @@ def storage_plan(args, scenes, adapter):
     identity = dict(split='official ScanNet train', scenes=scenes,
                     calibration_sha256=calibration, target_dtype='float32', feature_width=768,
                     frames='all valid common RGB-D/ODISE frames', vertices='full ScanNet mesh',
-                    estimator='v4-point-confidence-60-odise', scratch=str(args.scratch.resolve()),
+                    estimator=TARGET_RECIPE, scratch=str(args.scratch.resolve()),
                     storage_roots=[str(p) for p in volumes], reserves_gib=args.reserves_gib)
     if path.is_file():
         saved = json_file(path)
@@ -123,7 +125,8 @@ def storage_plan(args, scenes, adapter):
 def check_target(target, n):
     ready = json_file(target / 'ready.json')
     array = np.load(target / 'new-f3d.npy', mmap_mode='r', allow_pickle=False)
-    if (ready['vertices'] != n or array.shape != (n, 768) or array.dtype != np.float32
+    if (ready.get('recipe') != TARGET_RECIPE or ready['vertices'] != n
+            or array.shape != (n, 768) or array.dtype != np.float32
             or not (target / 'new-meta.npz').is_file()):
         raise ValueError(f'Invalid completed V4 target in {target}')
     return ready
@@ -155,7 +158,7 @@ def generate(args, plan, adapter, thermal):
     if not pending:
         return report
 
-    status(args, 'loading-teachers', completed=len(report), total=total)
+    status(args, 'loading-teachers', completed=len(report), evaluated=0, total=total)
     net, transform = load_frozen_model()
     encoder = visual_encoder(Path('weights').resolve())
     joint = JointCalibration.from_file(adapter)
@@ -169,7 +172,7 @@ def generate(args, plan, adapter, thermal):
             raise OSError(f'{scene}: insufficient space in {target.parent}')
         try:
             torch.cuda.reset_peak_memory_stats()
-            status(args, 'projection', completed=len(report), total=total, scene=scene, failed=len(errors))
+            status(args, 'projection', completed=len(report), evaluated=0, total=total, scene=scene, failed=len(errors))
             net.cuda()
             encoder.cuda()
             with tempfile.TemporaryDirectory(prefix=f'{scene}-', dir=args.scratch) as scratch:
@@ -181,19 +184,19 @@ def generate(args, plan, adapter, thermal):
                 net.cpu()
                 encoder.cpu()
                 torch.cuda.empty_cache()
-                status(args, 'fusion', completed=len(report), total=total, scene=scene, failed=len(errors))
-                bank_device = 'cuda'
-                try:
-                    result = make_target(scene, work, target, args.v3, joint, reuse_evidence=True,
-                                         indexed_proposals=args.indexed_proposals, prefetch_io=args.prefetch_io)
-                except torch.cuda.OutOfMemoryError:
-                    bank_device = 'cpu'
-                if bank_device == 'cpu':
+                status(args, 'fusion', completed=len(report), evaluated=0, total=total, scene=scene, failed=len(errors))
+                for bank_device, point_chunk in (('cuda', 4096), ('cpu', 2048), ('cpu', 1024)):
+                    try:
+                        result = make_target(scene, work, target, args.v3, joint, reuse_evidence=True,
+                                             indexed_proposals=args.indexed_proposals, bank_device=bank_device,
+                                             prefetch_io=args.prefetch_io, point_chunk=point_chunk)
+                        break
+                    except torch.cuda.OutOfMemoryError:
+                        if point_chunk == 1024:
+                            raise
+                        print(f'{scene}: retry with CPU camera bank and smaller point chunks', flush=True)
+                    gc.collect()
                     torch.cuda.empty_cache()
-                    print(f'{scene}: retry with exact camera bank on CPU', flush=True)
-                    result = make_target(scene, work, target, args.v3, joint,
-                                         reuse_evidence=True, indexed_proposals=args.indexed_proposals,
-                                         bank_device=bank_device, prefetch_io=args.prefetch_io)
         except (OSError, ValueError, AssertionError, torch.cuda.OutOfMemoryError) as error:
             errors[scene] = {'type': type(error).__name__, 'error': str(error)}
             save_json(errors_path, errors)
@@ -206,6 +209,7 @@ def generate(args, plan, adapter, thermal):
         errors.pop(scene, None)
         row = dict(result, capture_seconds=capture_seconds, seconds=time.monotonic() - started,
                    peak_cuda_mib=torch.cuda.max_memory_allocated() / 2**20, bank_device=bank_device,
+                   point_chunk=point_chunk,
                    indexed_proposals=args.indexed_proposals, lseg_frame_batch_requested=args.frame_batch,
                    lseg_batch_reductions=batch_retries, prefetch_io=args.prefetch_io,
                    reused=False, path=str(target))
@@ -258,11 +262,11 @@ def score(args, plan, adapter, report):
         status(args, 'teacher-evaluation', completed=len(report), total=len(plan['scenes']),
                evaluated=pos-1, scene=scene)
         path = output / 'scenes' / f'{scene}.json'
-        if not path.is_file():
+        result = json_file(path) if path.is_file() else {}
+        if result.get('recipe') != TARGET_RECIPE:
             result = scene_metrics(scene, Path(report[scene]['path']), args.v3 / 'geometry', joint, maps)
+            result['recipe'] = TARGET_RECIPE
             save_json(path, result)
-        else:
-            result = json_file(path)
         row = {k: result[k] for k in ('scene', 'vertices', 'observed', 'zero_confidence', 'gt_source')}
         for domain, by_size in result['counts'].items():
             for n, values in by_size.items():
@@ -280,7 +284,7 @@ def score(args, plan, adapter, report):
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
-    result = dict(split='official train, pseudo-target evaluation', scenes=len(rows),
+    result = dict(recipe=TARGET_RECIPE, split='official train, pseudo-target evaluation', scenes=len(rows),
                   vertices=sum(r['vertices'] for r in rows), observed=sum(r['observed'] for r in rows),
                   zero_confidence=sum(r['zero_confidence'] for r in rows), metrics=pooled)
     save_json(output / 'summary.json', result)
@@ -295,10 +299,10 @@ def main():
     parser.add_argument('--reserves-gib', type=int, nargs='+',
                         help='Free-space reserves for primary and additional volumes, in order')
     parser.add_argument('--scratch', type=Path, help='Temporary staging root, defaults to OUTPUT/staging')
-    parser.add_argument('--reuse', type=Path, help='Reuse verified RegPix3D targets from a separate export')
+    parser.add_argument('--reuse', type=Path, help='Reuse verified targets with the same recipe from a separate export')
     parser.add_argument('--inputs', '--v3', dest='v3', type=Path, default=DEFAULT_V3)
     parser.add_argument('--scenes', nargs='+', help='Subset of official train for a smoke run')
-    parser.add_argument('--frame-batch', type=int, default=1, help='Maximum LSeg batch at fixed resolution')
+    parser.add_argument('--frame-batch', type=int, default=4, help='Maximum LSeg batch at fixed resolution')
     parser.add_argument('--indexed-proposals', action='store_true', help='Use exact sparse candidate retrieval')
     parser.add_argument('--prefetch-io', action='store_true', help='Overlap frame preparation and temporary I/O')
     args = parser.parse_args()

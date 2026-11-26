@@ -269,7 +269,7 @@ def prepare_point_context(scene, base, stage, joint, *, prepared=None, geometry=
                 frames=frames, a_count=len(data['points_offsets'])-1)
 
 @torch.inference_mode()
-def point_field(context, joint, active=None, queries=None):
+def point_field(context, joint, active=None, queries=None, *, consensus=None, fill_grey=True):
     xyz,graph,ids,aa,all_a,verts=(context[k] for k in ('xyz','graph','ids','aa','all_a','verts'))
     native,camera_seen,kind,agreement,observations,camera,source=(
         context[k] for k in ('native','camera_seen','kind','agreement','observation','camera','source')
@@ -277,8 +277,11 @@ def point_field(context, joint, active=None, queries=None):
     visible,camera_count,pixel,mapped=(context[k] for k in ('visible','camera_count','pixel','mapped'))
     n=len(xyz)
     predictions={}
-    choice=choose_consensus(ids,verts,native,camera_seen,kind,agreement,active)
-    raw=per_camera_observations(verts,ids,choice['keep'],observations,camera,n)
+    if consensus is None:
+        choice=choose_consensus(ids,verts,native,camera_seen,kind,agreement,active)
+        raw=per_camera_observations(verts,ids,choice['keep'],observations,camera,n)
+    else:
+        choice,raw=consensus
     od=mapped_odise(joint,source,raw,len(verts))
     regional=torch.zeros_like(mapped)
     regional[verts]=od
@@ -306,7 +309,8 @@ def point_field(context, joint, active=None, queries=None):
         predictions['visible']=readout(fields,queries)
         for pred in predictions['visible'].values():
             pred[~visible]=-1
-    unseen_disconnected=fill_without_projection(xyz,graph,visible,fields,c)
+    unseen_disconnected=(fill_without_projection(xyz,graph,visible,fields,c)
+                         if fill_grey else np.zeros(n,bool))
     if queries is not None:
         predictions['full']=readout(fields,queries)
     region_conflict=np.zeros(n,bool); region_conflict[verts]=choice['conflict']
