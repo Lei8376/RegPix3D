@@ -1,9 +1,8 @@
 """Publish canonical Sonata loss and validation JSON files as TensorBoard scalars."""
 
-from project_paths import V3_ROOT
-
 import argparse
 from collections import defaultdict
+import fcntl
 import json
 import math
 from pathlib import Path
@@ -17,7 +16,7 @@ from tensorboard.summary.writer.event_file_writer import EventFileWriter
 
 from sonata_full_data import planned_epochs
 
-RUN = (V3_ROOT/'student-feature-only')
+RUN = Path('/data/datasets/sonata-v1/checkpoints/full/run')
 LOSSES = {'loss': 'train/total_loss', 'mask_loss': 'train/mask_loss'}
 
 
@@ -28,9 +27,18 @@ def loss_values(row):
         values['train/mask_loss_raw'] = row['raw_mask_loss']
     if 'raw_pair_loss' in row:
         values.update({'train/pair_loss_raw':row['raw_pair_loss'], 'train/pair_loss':row['pair_loss']})
-    for key in ('applied_mask_weight','separation_weight','similar_negative_scale'):
+    for key in ('visual_rank_loss', 'visual_rank_loss_raw'):
+        if key in row:
+            values[f'train/{key}'] = row[key]
+    for key in ('applied_mask_weight', 'separation_weight', 'similar_negative_scale',
+                'relative_weight_shift', 'adaptive_strength', 'base_direct_share', 'base_propagated_share',
+                'direct_relative_weight_shift', 'propagated_relative_weight_shift',
+                'direct_sampled_share_before', 'direct_sampled_share_after',
+                'propagated_sampled_share_before', 'propagated_sampled_share_after'):
         if key in row:
             values[f'weights/{key}'] = row[key]
+    for group, rate in row.get('learning_rates', {}).items():
+        values[f'lr/{group}'] = rate
     return values
 
 
@@ -79,7 +87,7 @@ def step_rows(log, scenes_per_epoch, start_epoch=None):
                 continue
             if 'step' not in data or 'epoch' not in data or 'loss' not in data:
                 continue
-            if 'mask_loss' not in data and 'pair_loss' not in data:
+            if not any(key in data for key in ('mask_loss', 'pair_loss', 'semantic_loss')):
                 continue
             if start_epoch is not None and data['epoch'] <= start_epoch:
                 continue
@@ -129,19 +137,7 @@ class Scalars:
         return len(additions)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--run', type=Path, default=RUN)
-    parser.add_argument('--log', type=Path, default=RUN.parent/'train.log')
-    parser.add_argument('--events', type=Path)
-    parser.add_argument('--start-epoch', type=int,
-                        help='Start validation at the fork epoch and training losses after it')
-    parser.add_argument('--compare-inference', action='store_true',
-                        help='Overlay the two alternate inference readouts with native point-cloud metrics')
-    parser.add_argument('--once', action='store_true')
-    args = parser.parse_args()
-    settings = json.loads((args.run/'settings.json').read_text())
-    directory = args.events or args.run/'tensorboard'
+def publish_run(args, directory, settings):
     epochs = Scalars(directory/'by_epoch')
     steps = Scalars(directory/'by_scene_step')
     comparisons = {}
@@ -155,7 +151,8 @@ def main():
                                 for name, writer in comparisons.items())
             if epoch_writes or step_writes:
                 print(f'Published {epoch_writes} epoch records and {step_writes} scene-step records', flush=True)
-            end = args.run / f'eval-epoch-{planned_epochs(args.run, settings):04d}.json'
+            last_epoch = args.through_epoch or planned_epochs(args.run, settings)
+            end = args.run / f'eval-epoch-{last_epoch:04d}.json'
             if args.once or end.is_file():
                 break
             time.sleep(10)
@@ -164,6 +161,34 @@ def main():
             writer.close()
         steps.close()
         epochs.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--run', type=Path, default=RUN)
+    parser.add_argument('--log', type=Path, default=RUN.parent/'train.log')
+    parser.add_argument('--events', type=Path)
+    parser.add_argument('--start-epoch', type=int,
+                        help='Start validation at the fork epoch and training losses after it')
+    parser.add_argument('--through-epoch', type=int, help='Keep publishing until this epoch has been evaluated')
+    parser.add_argument('--wait-for-settings', action='store_true')
+    parser.add_argument('--compare-inference', action='store_true',
+                        help='Overlay the two alternate inference readouts with native point-cloud metrics')
+    parser.add_argument('--once', action='store_true')
+    args = parser.parse_args()
+    path = args.run/'settings.json'
+    while args.wait_for_settings and not path.is_file():
+        time.sleep(2)
+    settings = json.loads(path.read_text())
+    directory = args.events or args.run/'tensorboard'
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory/'.writer.lock').open('a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f'TensorBoard writer already active for {directory}', flush=True)
+            return
+        publish_run(args, directory, settings)
 
 
 if __name__ == '__main__':

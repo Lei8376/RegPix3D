@@ -4,15 +4,14 @@
 
 RegPix3D uses multi-granular visual semantics to build 3D masks from registered RGB-D views. ODISE region evidence helps associate candidate masks across views. Local LSeg pixel evidence resolves disputed point membership. The resulting 3D regions provide evidence for one semantic vector and confidence per mesh vertex. A Sonata student learns from these targets and predicts point features from the 3D point cloud at inference.
 
-## Method
+## V5 method
 
-1. **Cross-view region association.** Project the mesh into every valid RGB-D and ODISE view. Match ODISE masks on co-visible points across independent camera groups. Use the shared points as the core of a candidate region and expand its supporting mask pool using geometric overlap and ODISE region similarity.
-2. **Pixel-guided 3D mask construction.** Use cross-view votes and mesh connectivity to establish an initial region. Compare LSeg features at disputed vertices with local inside and outside references to admit or reject individual vertices. Repeat across views so surfaces missing from one starting view can still contribute.
-3. **Pointwise semantic supervision.** Resolve overlapping region evidence using independent camera support, native ODISE embedding agreement, and local LSeg agreement. For points with resolved regional evidence and direct ODISE observations, mix 35% regional ODISE evidence with 65% direct ODISE evidence. The direct evidence comes from the masks containing the projected point in each view. Fuse the resulting evidence with the point's multi-view LSeg feature in the calibrated 768-dimensional space. Points with unresolved region ownership or outside all regions also fuse their own ODISE observation with LSeg when available. If a point lacks a direct ODISE observation, keep the resolved regional fusion or the LSeg-led fallback, as applicable.
-4. **Completion and confidence.** Fill vertices without a strict RGB-D projection from compatible high-confidence donors on the same surface. Use the nearest directly observed vertex along the mesh for remaining gaps and a spatial nearest neighbor for disconnected components. Assign confidence 0.37 to both unprojected vertices and directly observed vertices outside all regions. Unresolved region ownership retains confidence 0.38. Every vertex stores one FP32 feature and one confidence along with its direct-observation flag.
-5. **Confidence-weighted distillation.** Initialize from the official Sonata checkpoint. Optimize one pointwise cosine feature loss. In each scene, directly observed and propagated points receive separate loss budgets of 98% and 2%. Validation uses the student point cloud and fixed text queries.
+1. Match ODISE masks across camera groups on shared visible mesh vertices. Use the common vertices to form a core and consult local LSeg features when selecting points for a 3D region.
+2. Pool ODISE and LSeg features in each region and resolve overlapping regions in the shared 768-dimensional space. Fill remaining gaps using the V4 pooled recipe. V5 references exactly the same FP32 semantic field and vertex order.
+3. Split the camera groups into two disjoint sets. Compare the point features and, when available, the corresponding regional prototypes estimated independently in each half. Rank the scores within the scene and the original confidence tier, then add a continuous adjustment of up to ±0.20. Points without direct observations in both halves retain their original confidence.
+4. Fine-tune the full pretrained Sonata backbone with a new semantic head. Train with weighted pointwise cosine distance. Direct and propagated vertices receive 98% and 2% of the base loss budget in scenes containing both sources. After five warmup epochs, gradually increase student-driven reweighting to 0.75 by epoch ten. Four channel-dropout predictions estimate student stability, and reweighting preserves each sampled source's total weight.
 
-The released path produces a continuous semantic field and confidence. The 3D masks are intermediate regions and may overlap. The cached ODISE inputs used for the original runs include an upstream vocabulary prior. The shared semantic adapter is calibrated on ScanNet20/200 text anchors. Spatial association and point selection use visual evidence and geometry.
+The cached ODISE inputs used in the original runs include an upstream vocabulary prior. The shared semantic adapter uses ScanNet20/200 text anchors. Spatial association and continuous confidence use visual features and geometry. At evaluation the student reads the point cloud and uses fixed text queries.
 
 ## Install and prepare
 
@@ -21,8 +20,9 @@ Follow [setup](docs/setup.md) for the two CUDA environments, authorized ScanNet 
 ```bash
 ASSETS="$REGPIX3D_DATA_ROOT/cache/sonata-v1-full"
 INPUTS="${REGPIX3D_INPUT_ROOT:-$REGPIX3D_DATA_ROOT/datasets/regpix3d-inputs}"
-EXPORT="$REGPIX3D_DATA_ROOT/datasets/regpix3d/selected-v4"
-RUN="$REGPIX3D_DATA_ROOT/datasets/regpix3d/student-selected-v4"
+export REGPIX3D_V4_POOL_ROOT="$REGPIX3D_DATA_ROOT/datasets/regpix3d/pooled-full"
+export REGPIX3D_V5_ROOT="$REGPIX3D_DATA_ROOT/datasets/regpix3d/v5"
+RUN="$REGPIX3D_V5_ROOT/student-pretrained-final"
 
 for split in train val teacher-train-gt; do
   scripts/teacher.sh fetch_sonata_full_assets.py --root "$ASSETS" --split "$split"
@@ -33,28 +33,30 @@ scripts/teacher.sh sonata_eval_banks.py --out "$INPUTS/inputs/eval-text-banks.np
 scripts/teacher.sh prepare_inputs.py calibration --out "$INPUTS"
 ```
 
-## Generate and score targets
+## Generate V5 targets
+
+A completed pooled V4 export can be reused by setting `REGPIX3D_V4_POOL_ROOT`. To generate that export, run the first command below. Allocate approximately 500 GiB for the original FP32 features. Optional `--storage` paths place features on additional filesystems.
 
 ```bash
-scripts/teacher.sh run_v4_full_targets.py --inputs "$INPUTS" --out "$EXPORT" \
-  --indexed-proposals --frame-batch 4 --prefetch-io
+scripts/teacher.sh run_v4_pooled_full_targets.py --v3 "$INPUTS" --frame-batch 4
+scripts/teacher.sh run_v5_confidence.py
+scripts/teacher.sh verify_v5_confidence.py
 ```
 
-Use a fresh `EXPORT` directory for this recipe. The manifest and each scene's `ready.json` identify the recipe so a resumed run can verify its targets. The exporter generates all requested scenes before reading any saved targets for semantic evaluation. It writes a pooled report to `$EXPORT/teacher-metrics/summary.json` and a per-scene table to `$EXPORT/teacher-metrics/per-scene.csv`. Metrics include mIoU, mAcc and ScanNet200 head/common/tail, for the whole scene and separately for directly observed and propagated vertices. Teacher evaluation uses the official **training** split.
-
-The full FP32 export needs roughly 500 GiB for feature arrays plus metadata and temporary data. For multiple filesystems, add `--storage /path/to/volume1/targets /path/to/volume2/targets --reserves-gib 30 35 50`. Reserve values apply to the primary output filesystem and the two extra filesystems, in that order. Each scene remains a full point field. Use `--scenes scene0000_00` with a separate output directory for a smoke export.
-
-A larger LSeg frame batch can change near-threshold decisions through normal floating-point variation. Use `--frame-batch 1` throughout a run when reproducing the original single-frame teacher arithmetic. The exporter records the requested frame batch and batch reductions per scene. A reduction preserves image resolution and processes every input frame.
+The V5 export links to the V4 semantic files and saves new confidence arrays. Keep the original V4 feature files available. Set `REGPIX3D_V5_STORAGE` and `REGPIX3D_V5_SCRATCH` to override the output and temporary storage under the V5 root. The verifier checks every training scene against the original V4 point order and semantic metrics.
 
 ## Train Sonata
 
+Run training after `verification.json` reports `phase: completed` and `identical_semantic_counts: true`.
+
 ```bash
-scripts/train.sh --wait-for-export "$EXPORT" --targets "$EXPORT/targets" \
+scripts/train.sh --targets "$REGPIX3D_V5_ROOT/targets" \
+  --target-recipe v5-pooled-view-confidence-020 --weights /path/to/sonata.pth \
   --inputs "$INPUTS" --out "$RUN" --checkpoints "$RUN/checkpoints" \
-  --epochs 300 --interval 5 --propagation-share 0.02
+  --epochs 200 --interval 5 --seed 1463 --io-workers 4
 ```
 
-The trainer can be queued while teacher generation runs. It starts when the complete export and its matching teacher metrics are available. It trains on the 1,201 official ScanNet training scenes and evaluates on the 312 official validation scenes. Every five epochs it saves a resumable checkpoint and logs ScanNet20/200 metrics from pure point-cloud inference. Repeat the same command to resume from the latest checkpoint.
+The V5 defaults use AdamW, peak learning rates of `2e-5` for the backbone and `3e-4` for the head, five epochs of stepwise linear warmup, and one cosine decay to 5% of the peak. Z rotations are sampled continuously between −180° and 180° with probability 0.5. Mirroring is applied independently with probability 0.5. The trainer saves resumable checkpoints and evaluates ScanNet20/200 on the official validation split every five epochs. Repeat the same command to resume.
 
 ```bash
 .venv-student/bin/python sonata_tensorboard.py --run "$RUN" --log /dev/null

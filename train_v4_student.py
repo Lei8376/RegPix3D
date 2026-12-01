@@ -2,18 +2,22 @@
 
 import argparse
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from hashlib import sha256
 import json
+import math
 from pathlib import Path
 import shutil
 import time
 
 import numpy as np
 import torch
-from torch.nn.functional import normalize
 
 from project_paths import V3_ROOT
+from torch import nn
+from torch.nn.functional import normalize
+
 from sonata_full_data import ThermalGuard, save_json, split_lists
 from train_sonata_v1_masks import (
     AdaptiveBudget, MIB, SONATA, cleanup, is_cuda_oom, load_backbone, load_scene,
@@ -21,10 +25,111 @@ from train_sonata_v1_masks import (
 )
 from train_sonata_v3_student_pilot import SEMANTIC_SAMPLES, Student, evaluate, sample
 from train_v4_confidence_pilot import activate_state, persist_state, point_weights
+from v4_f3d_index import read_indexed_field
+from v4_student_geometry import teacher_with_surface_context, trusted_edges
 
 
 DEFAULT_INPUTS = V3_ROOT
 GIB = 2**30
+ORIENTATION_MODES = ('none', 'yaw', 'yaw_mirror', 'yaw45_mirror', 'continuous_yaw_mirror')
+V5_TARGET_RECIPE = 'v5-pooled-view-confidence-020'
+V5_WARMUP_EPOCHS = 5
+V5_START_LR_RATIO = .10
+V5_MIN_LR_RATIO = .05
+V5_ADAPTIVE_RAMP_EPOCHS = 5
+ADAPTIVE_MAX_STRENGTH = .75
+
+
+class RobustStudent(Student):
+    def __init__(self, backbone):
+        super().__init__(backbone)
+        self.robust = nn.Linear(backbone.feature_channels, 768)
+        self.register_buffer('robust_center', torch.full((2,), torch.nan))
+
+    def project_robust(self, features):
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            return self.robust(features).float()
+
+    @torch.no_grad()
+    def update_robust_center(self, stats):
+        count, total = tensor(np.sum(stats, axis=0, dtype=np.float32)[:2])
+        observed = total / count.clamp_min(1)
+        new = torch.where(self.robust_center.isfinite(), .9*self.robust_center+.1*observed, observed)
+        self.robust_center.copy_(torch.where(count > 0, new, self.robust_center))
+
+
+def same_source_mass(weights, factor, sources):
+    weighted = weights * factor
+    before = weights.new_zeros(2).index_add_(0, sources, weights)
+    after = weights.new_zeros(2).index_add_(0, sources, weighted)
+    return weighted * (before / after.clamp_min(1e-12))[sources]
+
+
+def robust_supervision(model, features, restore, teacher, weights, sources, use_adaptive):
+    ref = normalize(model.project_robust(features), dim=1)[restore]
+    error = 1 - (ref * teacher).sum(1)
+    # Cauchy penalty in angular error. Large deviations have reduced gradients.
+    robust = .5 * torch.log1p((error / .5).square())
+    with torch.no_grad():
+        counts = robust.new_zeros(2).index_add_(0, sources, torch.ones_like(robust))
+        totals = robust.new_zeros(2).index_add_(0, sources, robust.detach())
+        previous = weights
+        if use_adaptive:
+            center = torch.where(model.robust_center.isfinite(), model.robust_center,
+                                 totals / counts.clamp_min(1))
+            gate = .30 + .70 * torch.sigmoid((center[sources] - robust.detach()) / .15)
+            # Keep the same sampled loss mass per source in every shard.
+            weights = same_source_mass(weights, gate, sources)
+        shift = torch.stack(((weights-previous).abs().sum(), previous.sum()))
+        stats = torch.stack((counts, totals, shift)).cpu().numpy()
+    return robust.sum(), weights, stats
+
+
+@torch.no_grad()
+def confident_disagreement(model, features, restore, teacher, confidence, weights, sources, seed,
+                           strength=ADAPTIVE_MAX_STRENGTH, audit_sources=False):
+    generator = torch.Generator(device=features.device).manual_seed(seed)
+    mean = torch.zeros_like(teacher)
+    for _ in range(4):
+        keep = torch.rand(features.shape, device=features.device, generator=generator) >= .20
+        mean += normalize(model.project(features * keep / .80), dim=1)[restore] / 4
+    concentration = ((mean.norm(dim=1)-.65) / .35).clamp(0, 1)
+    agreement = (normalize(mean, dim=1) * teacher).sum(1)
+    reliable = ((confidence-.38) / (.80-.38)).clamp(0, 1)
+    difficulty = (.85-agreement).clamp(0, 1)
+    factor = 1 + strength * reliable * concentration * difficulty
+    revised = same_source_mass(weights, factor, sources)
+    changed = (revised - weights).abs()
+    if audit_sources:
+        shift = torch.stack([weights.new_zeros(2).index_add_(0, sources, mass)
+                             for mass in (changed, weights, revised)])
+    else:
+        shift = torch.stack((changed.sum(), weights.sum()))
+    return revised, shift.cpu().numpy()
+
+
+def visual_rank_loss(student, teacher, confidence, propagated, weights):
+    reliable = torch.nonzero((confidence >= .65) & ~propagated).flatten()
+    if len(reliable) < 2:
+        return student.new_zeros(()), student.new_zeros(2)
+    anchor = teacher[reliable]
+    prediction = student[reliable]
+    with torch.no_grad():
+        positions = torch.arange(min(len(reliable), 64), device=teacher.device)
+        bank = anchor[positions * len(reliable) // len(positions)]
+        teacher_similarity = anchor @ bank.T
+        comparable = (teacher_similarity >= .35) & (teacher_similarity <= .82)
+        target_margin = .90 * (1 - teacher_similarity)
+        correct = (prediction * anchor).sum(1)
+        shortfall = target_margin + prediction @ bank.T - correct[:, None]
+        hardest = shortfall.masked_fill(~comparable, -torch.inf).argmax(1)
+        valid = comparable.any(1)
+        target = target_margin.gather(1, hardest[:, None]).squeeze(1)
+        direction = anchor - bank[hardest]
+    student_margin = (prediction * direction).sum(1)
+    violation = (target - student_margin).relu() * valid
+    counts = torch.stack((valid.sum(), (violation.detach() > 0).sum())).float()
+    return (violation * weights[reliable]).sum(), counts
 
 
 def wait_for_teacher(args, scenes):
@@ -40,15 +145,15 @@ def wait_for_teacher(args, scenes):
             plan = json.loads((export / 'plan.json').read_text())
             targets = json.loads((args.targets / 'summary.json').read_text())
             adapter = args.inputs / 'inputs/joint-projection.npz'
-            recipe = teacher.get('recipe')
             if (list(scenes) != plan['scenes'] or set(targets) != set(scenes)
                     or teacher.get('completed') != len(scenes) or metrics.get('scenes') != len(scenes)
                     or teacher.get('evaluated') != len(scenes)
                     or metrics.get('split') != 'official train, pseudo-target evaluation'
-                    or (recipe is not None and (metrics.get('recipe') != recipe or plan.get('estimator') != recipe
-                                                or any(row.get('recipe') != recipe for row in targets.values())))
                     or sha256(adapter.read_bytes()).hexdigest() != plan['calibration_sha256']):
                 raise ValueError('Completed export does not match the full V4 student inputs')
+            if args.target_recipe and any(row.get('recipe') != args.target_recipe
+                                          for row in (teacher, plan, metrics, *targets.values())):
+                raise ValueError('Completed export contains a different V4 target recipe')
             return
         state = dict(phase='waiting-for-teacher', epoch=0, total_epochs=args.epochs,
                      teacher_phase=teacher.get('phase', 'pending'),
@@ -63,8 +168,9 @@ def wait_for_teacher(args, scenes):
 
 
 class CheckpointStore:
-    def __init__(self, index, locations):
+    def __init__(self, index, locations, backbone_sha256=None):
         self.index = index.resolve()
+        self.backbone_sha256 = backbone_sha256
         self.locations = [(Path(path).resolve(), int(reserve) * GIB)
                           for path, reserve in locations]
         if any(reserve < 0 for _, reserve in self.locations):
@@ -90,47 +196,138 @@ class CheckpointStore:
 
     def save(self, model, optimizer, epoch):
         if not self.locations:
-            persist_state(self.index / f'epoch-{epoch:04d}.pth', model, optimizer, epoch)
+            persist_state(self.index / f'epoch-{epoch:04d}.pth', model, optimizer, epoch,
+                          backbone_sha256=self.backbone_sha256)
             return
         available = [(shutil.disk_usage(root).free - reserve, root) for root, reserve in self.locations]
         free, root = max(available)
         if free < 2 * GIB:
             raise OSError('All V4 student checkpoint volumes are below the configured free-space reserve')
         path = root / f'epoch-{epoch:04d}.pth'
-        persist_state(path, model, optimizer, epoch)
+        persist_state(path, model, optimizer, epoch, backbone_sha256=self.backbone_sha256)
         self.publish(path)
 
 
-def read_target(root, scene, propagation_share):
+def read_target(root, scene, propagation_share, weighting='source_confidence', geometry_share=0.,
+                robust=False, disagreement=False, visual_rank=False, *, sequential=False, index=None):
     folder = root / scene
     with np.load(folder / 'new-meta.npz', allow_pickle=False) as archive:
         data = {key: archive[key] for key in ('coord', 'color', 'normal')}
         confidence = archive['confidence']
         propagated = archive['unobserved']
-    field = np.load(folder / 'new-f3d.npy', mmap_mode='r', allow_pickle=False)
+        edges = archive['edges'] if geometry_share else None
+    override = folder / 'confidence.npy'
+    has_override = override.is_file()
+    if has_override:
+        confidence = np.load(override, allow_pickle=False)
     n = len(data['coord'])
+    source = folder / 'new-f3d.npy'
+    field = read_indexed_field(index / f'{scene}.npz', source) if index is not None else None
+    indexed = field is not None and field.shape == (n, 768)
+    if not indexed:
+        field = np.load(source, mmap_mode=None if sequential else 'r', allow_pickle=False)
     if (not n or field.shape != (n, 768) or field.dtype != np.float32
             or any(points.shape != (n, 3) for points in data.values())
             or confidence.shape != (n,) or propagated.shape != (n,)
             or propagated.dtype != np.bool_ or not np.isfinite(confidence).all()
             or not ((confidence >= 0) & (confidence <= 1)).all()):
         raise ValueError(f'{scene}: invalid V4 point supervision')
-    weight = point_weights(confidence, propagated, 'source_confidence', propagation_share)
-    return dict(data, f3d=field, point_weight=weight,
-                weight_total=float(weight.sum(dtype=np.float64)))
+    weight = point_weights(confidence, propagated, weighting, propagation_share)
+    if geometry_share:
+        if (edges.ndim != 2 or edges.shape[1] != 2 or edges.min(initial=0) < 0
+                or edges.max(initial=-1) >= n or not np.issubdtype(edges.dtype, np.integer)):
+            raise ValueError(f'{scene}: invalid surface edges')
+        data.update(confidence=confidence, geometry_stats=[],
+                    trusted_edges=trusted_edges(data['coord'], data['normal'], edges,
+                                                confidence, propagated))
+    if robust:
+        data.update(propagated=propagated, robust_stats=[])
+    if disagreement or visual_rank:
+        data.update(confidence=confidence, propagated=propagated)
+    if disagreement:
+        data['disagreement_stats'] = []
+    weight_total = float(weight.sum(dtype=np.float64))
+    if has_override:
+        data['source_weight_budget'] = [
+            float(weight[~propagated].sum(dtype=np.float64)) / weight_total,
+            float(weight[propagated].sum(dtype=np.float64)) / weight_total,
+        ]
+    if visual_rank:
+        data['visual_rank_stats'] = []
+    return dict(data, f3d=field, point_weight=weight, indexed_target=indexed,
+                weight_total=weight_total)
 
 
-def backward_shard(model, point, inverse, data, ids, rng, semantic_samples):
+def training_inputs(order, reader, workers):
+    if not workers:
+        for scene in order:
+            yield scene, reader(scene, sequential=False)
+        return
+
+    pending = deque()
+    remaining = iter(order)
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix='v4-target-read') as pool:
+        for scene in remaining:
+            pending.append((scene, pool.submit(reader, scene, sequential=True)))
+            if len(pending) == workers:
+                break
+        while pending:
+            scene, future = pending.popleft()
+            data = future.result()
+            del future
+            next_scene = next(remaining, None)
+            if next_scene is not None:
+                pending.append((next_scene, pool.submit(reader, next_scene, sequential=True)))
+            # Forward passes and optimizer updates still follow the original order.
+            yield scene, data
+            del data
+
+
+def backward_shard(model, point, inverse, data, ids, rng, semantic_samples, geometry_share=0.,
+                   use_adaptive=False, disagreement_strength=0., visual_rank_weight=0.,
+                   audit_sources=False):
     selected = sample(np.arange(len(ids)), semantic_samples, rng)
     voxels, restored = torch.unique(inverse[tensor(selected)], sorted=True, return_inverse=True)
-    student = normalize(model.project(model.encode(point)[voxels]), dim=1)[restored]
+    encoded = model.encode(point)
+    student = normalize(model.project(encoded[voxels]), dim=1)[restored]
     sampled_ids = ids[selected]
     teacher = normalize(tensor(data['f3d'][sampled_ids]).float(), dim=1)
+    if geometry_share:
+        teacher, stats = teacher_with_surface_context(teacher, encoded, inverse, data, ids,
+                                                       selected, geometry_share)
+        data['geometry_stats'].append(stats)
     errors = 1 - (student * teacher).sum(1)
     # Uniformly sampled points estimate their shard's full weighted sum. Each
     # shard uses the same scene denominator, including after an OOM retry.
-    loss = ((errors * tensor(data['point_weight'][sampled_ids])).sum()
-            * (len(ids) / len(selected)) / data['weight_total'])
+    weight = tensor(data['point_weight'][sampled_ids])
+    auxiliary = 0.
+    sampling_scale = len(ids) / len(selected)
+    rank = 0.
+    if visual_rank_weight:
+        rank, counts = visual_rank_loss(student, teacher, tensor(data['confidence'][sampled_ids]),
+                                        tensor(data['propagated'][sampled_ids]), weight)
+        rank = rank * (sampling_scale / data['weight_total'])
+        data['visual_rank_stats'].append(torch.cat((rank.detach().reshape(1), counts)))
+    if 'robust_stats' in data:
+        sources = tensor(data['propagated'][sampled_ids].astype(np.int64))
+        raw, weight, stats = robust_supervision(model, encoded[voxels], restored, teacher,
+                                                 weight, sources, use_adaptive)
+        data['robust_stats'].append(stats * sampling_scale)
+        auxiliary = raw / len(data['coord'])
+    if disagreement_strength:
+        sources = tensor(data['propagated'][sampled_ids].astype(np.int64))
+        if audit_sources:
+            seed_parts = (*data['disagreement_seed'], int(ids[0]), int(sampled_ids[0]))
+            seed = int(np.random.SeedSequence(seed_parts).generate_state(1, dtype=np.uint64)[0])
+        else:
+            seed = int(data['scene_seed']+1000003*ids[0]+sampled_ids[0])
+        weight, shift = confident_disagreement(model, encoded[voxels], restored, teacher,
+                                               tensor(data['confidence'][sampled_ids]), weight,
+                                               sources, seed, disagreement_strength, audit_sources)
+        audit_scale = sampling_scale / data['weight_total'] if audit_sources else sampling_scale
+        data['disagreement_stats'].append(shift * audit_scale)
+    semantic = (errors * weight).sum() / data['weight_total'] * sampling_scale
+    loss = semantic + auxiliary * sampling_scale + visual_rank_weight * rank
     if not torch.isfinite(loss):
         raise FloatingPointError('Nonfinite V4 point distillation loss')
     loss.backward()
@@ -139,9 +336,13 @@ def backward_shard(model, point, inverse, data, ids, rng, semantic_samples):
 
 def train_scene(model, optimizer, data, budget, thermal, scene_seed, backward):
     all_ids = np.arange(len(data['coord']))
+    data['scene_seed'] = scene_seed
     for _ in range(12):
         rng = np.random.default_rng(scene_seed)
         pending = deque([all_ids])
+        for key in ('geometry_stats', 'robust_stats', 'disagreement_stats', 'visual_rank_stats'):
+            if key in data:
+                data[key].clear()
         optimizer.zero_grad(set_to_none=True)
         loss = peak_mib = 0.
         max_voxels = 0
@@ -174,6 +375,8 @@ def train_scene(model, optimizer, data, budget, thermal, scene_seed, backward):
         else:
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=5., error_if_nonfinite=True)
             optimizer.step()
+            if 'robust_stats' in data:
+                model.update_robust_center(data['robust_stats'])
             peak_mib = max(peak_mib, torch.cuda.max_memory_allocated() / MIB)
             budget.update(max_voxels, peak_mib, split)
             return loss, peak_mib
@@ -197,7 +400,148 @@ class ValidationScenes:
         return len(self.paths)
 
 
+def initialize_student(weights, random_init, student_type):
+    # Both backbone initialization paths leave the same CPU RNG for the head.
+    with torch.random.fork_rng(devices=[]):
+        if random_init:
+            from point_transformer_v3 import PointTransformerV3
+
+            backbone = PointTransformerV3.from_preset('sonata')
+            backbone.precision = 'bf16'
+        else:
+            backbone = load_backbone(weights, 'bf16')
+    return student_type(backbone).cuda()
+
+
+def load_lr_schedule(path):
+    if not path.is_file():
+        return None
+    schedule = json.loads(path.read_text())
+    if schedule.get('type') == 'cosine_restarts':
+        first, period, rise = (schedule[key] for key in ('first_epoch', 'cycle_epochs', 'rise_epochs'))
+        floor, initial, decay = (schedule[key] for key in ('min_ratio', 'start_ratio', 'peak_decay'))
+        if (not all(type(value) is int for value in (first, period, rise))
+                or first < 1 or not 2 <= rise < period or not 0 < floor <= initial <= 1
+                or not 0 < decay <= 1):
+            raise ValueError(f'Invalid cosine restart schedule in {path}')
+        return schedule
+    first, last, floor = (schedule[key] for key in ('first_epoch', 'last_epoch', 'min_ratio'))
+    if type(first) is not int or type(last) is not int or not 1 <= first < last or not 0 <= floor <= 1:
+        raise ValueError(f'Invalid learning-rate schedule in {path}')
+    if schedule.get('type') == 'polynomial':
+        power = schedule['power']
+        if not math.isfinite(power) or power <= 0:
+            raise ValueError(f'Invalid polynomial learning-rate power in {path}')
+    return schedule
+
+
+def learning_rate_factor(epoch, schedule):
+    if schedule.get('type') == 'cosine_restarts':
+        period, rise = schedule['cycle_epochs'], schedule['rise_epochs']
+        cycle, position = divmod(max(0, epoch - schedule['first_epoch']), period)
+        floor = schedule['min_ratio']
+        peak = floor + (1 - floor) * schedule['peak_decay'] ** cycle
+        if position < rise:
+            start = schedule['start_ratio'] if cycle == 0 else floor
+            progress = position / (rise - 1)
+            return start + (peak - start) * (1 - math.cos(math.pi * progress)) / 2.
+        progress = (position - rise + 1) / (period - rise)
+        return floor + (peak - floor) * (1 + math.cos(math.pi * progress)) / 2.
+    first, last, floor = (schedule[key] for key in ('first_epoch', 'last_epoch', 'min_ratio'))
+    progress = min(1., max(0., (epoch - first) / (last - first)))
+    if schedule.get('type') == 'polynomial':
+        return floor + (1. - floor) * (1. - progress) ** schedule['power']
+    return floor + (1. - floor) * (1. + math.cos(math.pi * progress)) / 2.
+
+
+def v5_learning_rate_factor(step, steps_per_epoch, epochs):
+    warmup = V5_WARMUP_EPOCHS * steps_per_epoch
+    if step < warmup:
+        progress = step / max(1, warmup - 1)
+        return V5_START_LR_RATIO + (1 - V5_START_LR_RATIO) * progress
+    last = steps_per_epoch * epochs - 1
+    progress = (step - warmup + 1) / (last - warmup + 1)
+    return V5_MIN_LR_RATIO + (1 - V5_MIN_LR_RATIO) * (1 + math.cos(math.pi * progress)) / 2.
+
+
+def v5_disagreement_strength(epoch, warmup):
+    progress = min(1., max(0., (epoch - warmup) / V5_ADAPTIVE_RAMP_EPOCHS))
+    return ADAPTIVE_MAX_STRENGTH * progress
+
+
+def quarter_turn(data, turns, mirror):
+    if not turns and not mirror:
+        return data
+    transformed = dict(data)
+    for key in ('coord', 'normal'):
+        original = data[key]
+        x = -original[:, 0] if mirror else original[:, 0]
+        y = original[:, 1]
+        new = original.copy()
+        if turns == 0:
+            new[:, 0] = x
+        elif turns == 1:
+            new[:, 0], new[:, 1] = -y, x
+        elif turns == 2:
+            new[:, 0], new[:, 1] = -x, -y
+        else:
+            new[:, 0], new[:, 1] = y, -x
+        transformed[key] = new
+    return transformed
+
+
+def scene_orientation(seed, mode):
+    if mode == 'none':
+        return 0, False
+    # Keep the original training randomness independent of this augmentation.
+    rng = np.random.default_rng([seed, 77657] if isinstance(seed, int) else seed)
+    if mode == 'continuous_yaw_mirror':
+        angle = float(rng.uniform(-math.pi, math.pi)) if rng.random() < .5 else 0.
+        return angle, rng.random() < .5
+    angles = 8 if mode == 'yaw45_mirror' else 4
+    turns = 0 if rng.random() < .5 else int(rng.integers(1, angles))
+    mirror = mode in ('yaw_mirror', 'yaw45_mirror') and rng.random() < .5
+    return turns, mirror
+
+
+def rotate_scene(data, turns, mirror, angles):
+    if angles is None:
+        if not turns:
+            return quarter_turn(data, 0, mirror)
+        return rotate_xy(data, turns, mirror, flip_after=True)
+    if angles == 4:
+        return quarter_turn(data, turns, mirror)
+    if turns % 2 == 0:
+        return quarter_turn(data, turns // 2, mirror)
+    return rotate_xy(data, turns * math.pi / 4, mirror)
+
+
+def rotate_xy(data, angle, mirror, *, flip_after=False):
+    cosine, sine = math.cos(angle), math.sin(angle)
+    transformed = dict(data)
+    for key in ('coord', 'normal'):
+        original = data[key]
+        x = -original[:, 0] if mirror and not flip_after else original[:, 0]
+        y = original[:, 1]
+        new = original.copy()
+        new[:, 0] = cosine * x - sine * y
+        new[:, 1] = sine * x + cosine * y
+        if mirror and flip_after:
+            new[:, 0] *= -1
+        transformed[key] = new
+    return transformed
+
+
+def checkpoint_digest(path):
+    digest = sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(4 * MIB), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 def run(args):
+    v5 = args.target_recipe == V5_TARGET_RECIPE
     official = split_lists()
     plan = json.loads(args.plan.read_text()) if args.plan else official
     train, val = plan['train'], plan['val']
@@ -210,8 +554,22 @@ def run(args):
               for name in ('ready.json', 'new-f3d.npy', 'new-meta.npz'))]
     if missing:
         raise FileNotFoundError(f'Missing {len(missing)} V4 training targets, first: {missing[0]}')
+    if args.target_recipe:
+        for scene in train:
+            metadata = json.loads((args.targets / scene / 'ready.json').read_bytes())
+            if metadata.get('scene') != scene or metadata.get('recipe') != args.target_recipe:
+                raise ValueError(f'{scene}: expected target recipe {args.target_recipe}')
+            if args.target_recipe == V5_TARGET_RECIPE and not (
+                    args.targets / scene / 'confidence.npy').is_file():
+                raise FileNotFoundError(f'{scene}: missing V5 point confidence')
 
     validation = ValidationScenes(args.inputs / 'validation', val)
+    boundaries = None
+    if args.validation_boundaries:
+        boundaries = {}
+        for scene in val:
+            with np.load(args.validation_boundaries / f'{scene}.npz', allow_pickle=False) as archive:
+                boundaries[scene] = {n: archive[n] for n in ('20', '200')}
     with np.load(args.inputs / 'inputs/joint-projection.npz', allow_pickle=False) as archive:
         queries = tensor(archive['query']).float()
     banks = {'20': queries[:20], '200': queries[20:]}
@@ -219,12 +577,55 @@ def run(args):
     with np.load(args.inputs / 'inputs/eval-text-banks.npz', allow_pickle=False) as archive:
         subsets['200'].update({name: archive[name] for name in ('head', 'common', 'tail')})
 
-    store = CheckpointStore(args.checkpoints, args.checkpoint_location)
+    pretrained_sha256 = None
+    if args.head_only_checkpoints or args.warm_start:
+        from point_transformer_v3.presets import SONATA_WEIGHTS
+        pretrained_sha256 = SONATA_WEIGHTS.sha256
+    backbone_sha256 = pretrained_sha256 if args.head_only_checkpoints else None
+    store = CheckpointStore(args.checkpoints, args.checkpoint_location, backbone_sha256)
     settings = dict(train=train, val=val, targets=str(args.targets.resolve()),
-                    inputs=str(args.inputs.resolve()), weights=str(args.weights.resolve()),
+                    inputs=str(args.inputs.resolve()),
+                    weights=None if args.random_init else str(args.weights.resolve()),
                     seed=args.seed, voxel_budget=args.voxels, semantic_samples=args.semantic_samples,
                     propagation_share=args.propagation_share, interval=args.interval,
-                    backbone_lr=2e-5, head_lr=3e-4)
+                    backbone_lr=args.backbone_lr, head_lr=args.head_lr)
+    if args.weighting != 'source_confidence' or args.freeze_backbone or args.geometry_share or args.target_recipe:
+        settings.update(weighting=args.weighting, freeze_backbone=args.freeze_backbone,
+                        geometry_share=args.geometry_share, target_recipe=args.target_recipe)
+    if args.robust_head != 'off':
+        settings.update(robust_head=args.robust_head, adaptive_warmup=args.adaptive_warmup)
+    if args.confident_disagreement:
+        settings.update(confident_disagreement=True, adaptive_warmup=args.adaptive_warmup)
+    if args.visual_rank_weight:
+        settings['visual_rank_weight'] = args.visual_rank_weight
+    if args.validation_boundaries:
+        settings['validation_boundaries'] = str(args.validation_boundaries.resolve())
+    if backbone_sha256 is not None:
+        settings.update(checkpoint_format='head-only', frozen_backbone_sha256=backbone_sha256)
+    if args.tune_last_stage:
+        settings.update(tune_last_stage=True, last_stage_lr=args.last_stage_lr)
+    if args.warm_start:
+        settings.update(warm_start=str(args.warm_start.resolve()),
+                        warm_start_sha256=sha256(args.warm_start.read_bytes()).hexdigest())
+    if args.resume_from:
+        settings.update(resume_from=str(args.resume_from.resolve()),
+                        resume_from_sha256=checkpoint_digest(args.resume_from),
+                        orientation=args.orientation)
+    elif args.orientation != 'none':
+        settings['orientation'] = args.orientation
+    if v5:
+        settings.update(
+            training_schedule=dict(epochs=args.epochs, unit='optimizer_step',
+                                   warmup_epochs=V5_WARMUP_EPOCHS, warmup_start_ratio=V5_START_LR_RATIO,
+                                   minimum_ratio=V5_MIN_LR_RATIO, decay='cosine'),
+            student_adaptation=dict(warmup_epochs=args.adaptive_warmup,
+                                    ramp_epochs=V5_ADAPTIVE_RAMP_EPOCHS,
+                                    strength=ADAPTIVE_MAX_STRENGTH,
+                                    passes=4, channel_dropout=.20),
+            random_streams='seedsequence-global-epoch-scene-stream',
+            optimizer=dict(name='AdamW', betas=[.9, .999], eps=1e-8,
+                           weight_decay=.01, gradient_clip_norm=5.),
+        )
     settings_path = args.out / 'settings.json'
     storage = [[str(path), bytes_reserved // GIB] for path, bytes_reserved in store.locations]
     if settings_path.exists():
@@ -242,18 +643,68 @@ def run(args):
 
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
-    model = Student(load_backbone(args.weights, 'bf16')).cuda()
-    optimizer = torch.optim.AdamW([
-        dict(params=model.backbone.parameters(), lr=settings['backbone_lr']),
-        dict(params=model.semantic.parameters(), lr=settings['head_lr']),
-    ], foreach=False)
-    start = activate_state(checkpoints[-1], model, optimizer) if checkpoints else 0
+    student_type = Student if args.robust_head == 'off' else RobustStudent
+    model = initialize_student(args.weights, args.random_init, student_type)
+    group_names = ['semantic_head']
+    groups = [dict(params=model.semantic.parameters(), lr=settings['head_lr'])]
+    if args.robust_head != 'off':
+        group_names.append('robust_head')
+        groups.append(dict(params=model.robust.parameters(), lr=settings['head_lr']))
+    fixed_backbone_mode = args.freeze_backbone or args.tune_last_stage
+    if fixed_backbone_mode:
+        model.backbone.requires_grad_(False).eval()
+    else:
+        group_names.insert(0, 'backbone')
+        groups.insert(0, dict(params=model.backbone.parameters(), lr=settings['backbone_lr']))
+    base_rates = [group['lr'] for group in groups]
+    optimizer = torch.optim.AdamW(groups, betas=(.9, .999), eps=1e-8, weight_decay=.01, foreach=False)
+    start = 0
+    if args.resume_from and not checkpoints:
+        start = activate_state(args.resume_from, model, optimizer)
+    if args.warm_start and not checkpoints:
+        start = activate_state(args.warm_start, model, optimizer, backbone_sha256=pretrained_sha256)
+    if args.tune_last_stage:
+        # Use the same serialization and stochastic-depth behavior as the frozen control.
+        last_stage = model.backbone.enc[-1].requires_grad_(True)
+        optimizer.add_param_group(dict(params=last_stage.parameters(), lr=args.last_stage_lr))
+        group_names.append('last_stage')
+        base_rates.append(args.last_stage_lr)
+    if checkpoints:
+        start = activate_state(checkpoints[-1], model, optimizer, backbone_sha256=backbone_sha256)
     if start > args.epochs:
         raise ValueError('Requested training end precedes the latest checkpoint')
+    lr_schedule = load_lr_schedule(args.out / 'lr-schedule.json')
+    if v5 and lr_schedule is not None:
+        raise ValueError('V5 uses the optimizer-step schedule stored in settings.json')
+    if v5 and start:
+        progress_file = args.out / f'train-epoch-{start:04d}.json'
+        progress = json.loads(progress_file.read_text())
+        if progress.get('optimizer_steps') != start * len(train):
+            raise ValueError('V5 checkpoint and optimizer step log disagree')
     thermal = ThermalGuard()
-    budget = AdaptiveBudget(args.voxels)
-    backward = partial(backward_shard, semantic_samples=args.semantic_samples)
+    resume_budget = args.voxels
+    resume_log = args.out / f'train-epoch-{start:04d}.json'
+    if (lr_schedule or v5) and start and resume_log.is_file():
+        resume_budget = json.loads(resume_log.read_text()).get('voxel_limit', resume_budget)
+    budget = AdaptiveBudget(resume_budget)
     indices = {name: i for i, name in enumerate(train)}
+    io_workers = args.io_workers
+    if io_workers is None:
+        io_workers = 4 if args.freeze_backbone and args.wait_for_export else 0
+    index = args.f3d_index
+    if index is None and args.wait_for_export:
+        default_index = args.wait_for_export.with_name(f'{args.wait_for_export.name}-f3d-index')
+        if (default_index / 'scenes').is_dir():
+            index = default_index
+    index = index / 'scenes' if index is not None else None
+    print(json.dumps(dict(data_workers=io_workers,
+                          target_read_mode='sequential prefetch' if io_workers else 'mmap',
+                          f3d_index=str(index) if index is not None else None,
+                          start_epoch=start, initialization='random' if args.random_init else 'sonata-pretrained',
+                          lr_schedule=lr_schedule,
+                          tunable_backbone_parameters=sum(
+                              p.numel() for p in model.backbone.parameters() if p.requires_grad)
+                          )), flush=True)
 
     def status(phase, epoch, **extra):
         save_json(args.out / 'status.json', dict(phase=phase, epoch=epoch,
@@ -261,26 +712,164 @@ def run(args):
 
     def validate(epoch):
         status('evaluation', epoch, validation_scenes=len(validation))
-        evaluate(model, validation, banks, subsets, thermal, args.out, epoch)
+        evaluate(model, validation, banks, subsets, thermal, args.out, epoch,
+                 boundary_masks=boundaries)
 
-    if start and not (args.out / f'eval-epoch-{start:04d}.json').is_file():
+    if checkpoints and not (args.out / f'eval-epoch-{start:04d}.json').is_file():
         validate(start)
+    continuous_orientation = args.orientation == 'continuous_yaw_mirror'
     for epoch in range(start + 1, args.epochs + 1):
         begin = time.monotonic()
+        if lr_schedule is not None:
+            factor = learning_rate_factor(epoch, lr_schedule)
+            for group, base in zip(optimizer.param_groups, base_rates, strict=True):
+                group['lr'] = base * factor
+        learning_rates = {name: group['lr'] for name, group in
+                          zip(group_names, optimizer.param_groups, strict=True)}
         model.train()
+        if fixed_backbone_mode:
+            model.backbone.eval()
+        adaptive = args.robust_head == 'adaptive' and epoch > args.adaptive_warmup
+        strength = 0.
+        if args.confident_disagreement:
+            if v5:
+                strength = v5_disagreement_strength(epoch, args.adaptive_warmup)
+            elif epoch > args.adaptive_warmup:
+                strength = ADAPTIVE_MAX_STRENGTH
+        disagreement = strength > 0.
+        backward = partial(backward_shard, semantic_samples=args.semantic_samples,
+                           geometry_share=args.geometry_share, use_adaptive=adaptive,
+                           disagreement_strength=strength, visual_rank_weight=args.visual_rank_weight,
+                           audit_sources=v5)
         losses = []
+        angles = 8 if args.orientation == 'yaw45_mirror' else 4
+        if continuous_orientation:
+            angles = None
+        orientation_counts = np.zeros((2 if angles is None else angles, 2), dtype=np.int64)
+        auxiliary_losses = []
+        rank_stats = []
+        geometry_stats = []
+        weight_shifts = []
+        source_budgets = []
+        initial_learning_rates = None
         peak = 0.
-        for pos, scene in enumerate(np.random.default_rng(args.seed + epoch).permutation(train), 1):
-            status('training', epoch, scene=scene, step=pos, steps_per_epoch=len(train))
-            data = read_target(args.targets, scene, args.propagation_share)
-            seed = args.seed + epoch * 1009 + indices[scene]
-            loss, peak_mib = train_scene(model, optimizer, data, budget, thermal, seed, backward)
+        reader = partial(read_target, args.targets, propagation_share=args.propagation_share,
+                         weighting=args.weighting, geometry_share=args.geometry_share,
+                         robust=args.robust_head != 'off', disagreement=disagreement,
+                         visual_rank=bool(args.visual_rank_weight), index=index)
+        order_seed = [args.seed, epoch, 0] if v5 else args.seed + epoch
+        order = np.random.default_rng(order_seed).permutation(train)
+        data_wait = 0.
+        indexed_scenes = 0
+        dense_fallbacks = []
+        read_start = time.monotonic()
+        for pos, (scene, data) in enumerate(training_inputs(order, reader, io_workers), 1):
+            data_wait += time.monotonic() - read_start
+            indexed_scenes += data['indexed_target']
+            if index is not None and not data['indexed_target']:
+                dense_fallbacks.append(scene)
+            if v5:
+                update = (epoch - 1) * len(train) + len(losses)
+                factor = v5_learning_rate_factor(update, len(train), args.epochs)
+                for group, base in zip(optimizer.param_groups, base_rates, strict=True):
+                    group['lr'] = base * factor
+                learning_rates = {name: group['lr'] for name, group in
+                                  zip(group_names, optimizer.param_groups, strict=True)}
+                if initial_learning_rates is None:
+                    initial_learning_rates = learning_rates
+                source_budgets.append(data['source_weight_budget'])
+            status('training', epoch, scene=scene, step=pos, steps_per_epoch=len(train),
+                   learning_rates=learning_rates)
+            if v5:
+                scene_key = [args.seed, epoch, indices[scene]]
+                seed = [*scene_key, 1]
+                orientation_seed = [*scene_key, 2]
+                data['disagreement_seed'] = [*scene_key, 3]
+            else:
+                seed = args.seed + epoch * 1009 + indices[scene]
+                orientation_seed = seed
+            turns, mirror = scene_orientation(orientation_seed, args.orientation)
+            rotation_bin = int(turns != 0.) if continuous_orientation else turns
+            orientation_counts[rotation_bin, int(mirror)] += 1
+            loss, peak_mib = train_scene(model, optimizer, rotate_scene(data, turns, mirror, angles),
+                                         budget, thermal, seed, backward)
             losses.append(loss)
             peak = max(peak, peak_mib)
+            if args.geometry_share:
+                geometry_stats.extend(data['geometry_stats'])
+            if args.robust_head != 'off':
+                stats = np.sum(data['robust_stats'], axis=0)
+                auxiliary_losses.append(float(stats[1].sum()) / len(data['coord']))
+                weight_shifts.append(stats[2])
+            if disagreement:
+                weight_shifts.extend(data['disagreement_stats'])
+            if args.visual_rank_weight:
+                rank_stats.append(torch.stack(data['visual_rank_stats']).sum(0).cpu().tolist())
+            if args.log_every and (pos % args.log_every == 0 or pos == len(order)):
+                average = float(np.mean(losses[-args.log_every:]))
+                row = dict(epoch=epoch, step=pos, loss=average, semantic_loss=average)
+                if v5:
+                    row.update(learning_rates=learning_rates, optimizer_steps=update + 1,
+                               adaptive_strength=strength)
+                if auxiliary_losses:
+                    row['semantic_loss'] -= float(np.mean(auxiliary_losses[-args.log_every:]))
+                if rank_stats:
+                    row['visual_rank_loss_raw'] = float(np.mean(rank_stats[-args.log_every:], axis=0)[0])
+                    row['visual_rank_loss'] = args.visual_rank_weight * row['visual_rank_loss_raw']
+                    row['semantic_loss'] -= row['visual_rank_loss']
+                print(json.dumps(row), flush=True)
             del data
+            read_start = time.monotonic()
         mean = float(np.mean(losses))
         row = dict(epoch=epoch, loss=mean, semantic_loss=mean, peak_cuda_mib=peak,
+                   input_wait_seconds=data_wait, data_workers=io_workers, indexed_scenes=indexed_scenes,
+                   voxel_limit=budget.limit, cuda_oom_retries=budget.ooms,
+                   learning_rates=learning_rates,
                    seconds=time.monotonic() - begin)
+        if args.orientation != 'none' or args.resume_from:
+            row['orientation_counts'] = orientation_counts.tolist()
+            if continuous_orientation:
+                row['orientation_count_rows'] = ['no_rotation', 'continuous_rotation']
+            row['scenes_seen'] = len(losses)
+        if dense_fallbacks:
+            row['dense_fallback_scenes'] = dense_fallbacks
+        if args.robust_head != 'off':
+            auxiliary = float(np.mean(auxiliary_losses))
+            row.update(semantic_loss=mean-auxiliary, robust_loss=auxiliary,
+                       adaptive_confidence_active=adaptive,
+                       robust_center=[c if np.isfinite(c) else None for c in model.robust_center.tolist()])
+        if args.confident_disagreement:
+            row['confident_disagreement_active'] = disagreement
+        if rank_stats:
+            rank_sum, eligible, active = np.sum(rank_stats, axis=0)
+            rank_mean = float(rank_sum / len(losses))
+            rank_applied = args.visual_rank_weight * rank_mean
+            row['semantic_loss'] -= rank_applied
+            row.update(visual_rank_loss_raw=rank_mean, visual_rank_loss=rank_applied,
+                       visual_rank_eligible=int(eligible), visual_rank_active=int(active))
+        if v5:
+            direct, propagated = np.sum(source_budgets, axis=0)
+            row.update(optimizer_steps=epoch * len(train), initial_learning_rates=initial_learning_rates,
+                       adaptive_strength=strength, base_direct_share=float(direct / (direct + propagated)),
+                       base_propagated_share=float(propagated / (direct + propagated)),
+                       relative_weight_shift=0.)
+            if weight_shifts:
+                shift, before, after = np.sum(weight_shifts, axis=0, dtype=np.float64)
+                np.testing.assert_allclose(after, before, rtol=1e-5, atol=1e-8,
+                                           err_msg='Student adaptation changed the sampled source budget')
+                row['relative_weight_shift'] = float(shift.sum() / before.sum())
+                for i, source in enumerate(('direct', 'propagated')):
+                    if before[i] > 0:
+                        row[f'{source}_relative_weight_shift'] = float(shift[i] / before[i])
+                    row[f'{source}_sampled_share_before'] = float(before[i] / before.sum())
+                    row[f'{source}_sampled_share_after'] = float(after[i] / after.sum())
+        elif weight_shifts:
+            shift, original = np.sum(weight_shifts, axis=0)
+            row['relative_weight_shift'] = float(shift / original)
+        if geometry_stats:
+            total, changed, influence = np.sum(geometry_stats, axis=0)
+            row.update(sampled_points=int(total), geometry_updated_points=int(changed),
+                       geometry_mean_share=influence / max(1, changed))
         save_json(args.out / f'train-epoch-{epoch:04d}.json', row)
         print(json.dumps(row), flush=True)
         if epoch % args.interval == 0 or epoch == args.epochs:
@@ -299,18 +888,88 @@ def main():
     parser.add_argument('--plan', type=Path, help='Explicit official train/val subset for a pilot')
     parser.add_argument('--wait-for-export', type=Path, help='Start only after the full teacher export is scored')
     parser.add_argument('--inputs', type=Path, default=DEFAULT_INPUTS)
-    parser.add_argument('--weights', type=Path, default=SONATA / 'inputs/sonata.pth')
+    parser.add_argument('--validation-boundaries', type=Path)
+    initialization = parser.add_mutually_exclusive_group()
+    initialization.add_argument('--weights', type=Path, default=SONATA / 'inputs/sonata.pth')
+    initialization.add_argument('--random-init', action='store_true',
+                                help='Train the Sonata architecture from random initialization')
     parser.add_argument('--epochs', type=int, required=True)
     parser.add_argument('--interval', type=int, default=5)
+    parser.add_argument('--log-every', type=int, default=20, metavar='SCENES',
+                        help='Log a rolling mean loss after this many scenes (0 disables step logging)')
     parser.add_argument('--seed', type=int, default=1463)
     parser.add_argument('--voxels', type=int, default=160000)
     parser.add_argument('--semantic-samples', type=int, default=SEMANTIC_SAMPLES)
+    parser.add_argument('--io-workers', type=int,
+                        help='Number of sequential prefetch readers; 0 reverts to memory mapping')
+    parser.add_argument('--f3d-index', type=Path, help='Read an optional lossless V4 feature index')
     parser.add_argument('--propagation-share', type=float, default=.02)
+    parser.add_argument('--weighting', choices=('source_equal', 'source_confidence'),
+                        default='source_confidence')
+    backbone = parser.add_mutually_exclusive_group()
+    backbone.add_argument('--freeze-backbone', action='store_true')
+    backbone.add_argument('--tune-last-stage', action='store_true',
+                          help='Train the last Sonata encoder stage and the semantic head')
+    parser.add_argument('--backbone-lr', type=float, default=2e-5)
+    parser.add_argument('--head-lr', type=float, default=3e-4)
+    parser.add_argument('--last-stage-lr', type=float, default=5e-6)
+    parser.add_argument('--warm-start', type=Path,
+                        help='Start a new run from a matching frozen-backbone head checkpoint')
+    parser.add_argument('--resume-from', type=Path,
+                        help='Initialize a new full-backbone run with model, optimizer and RNG from a full checkpoint')
+    parser.add_argument('--orientation', choices=ORIENTATION_MODES,
+                        help='Optional scene-wise training rotation and reflection about the vertical axis')
+    parser.add_argument('--head-only-checkpoints', action='store_true',
+                        help='Save trained head state and reference the pinned frozen Sonata checkpoint')
+    parser.add_argument('--geometry-share', type=float, default=0.,
+                        help='Maximum local donor contribution to a weak point target')
+    parser.add_argument('--target-recipe', help='Require this recipe identifier in every target manifest')
+    parser.add_argument('--robust-head', choices=('off', 'auxiliary', 'adaptive'), default='off')
+    parser.add_argument('--confident-disagreement', action='store_true')
+    parser.add_argument('--visual-rank-weight', type=float, default=0.,
+                        help='Weight for a teacher-derived visual feature ranking margin')
+    parser.add_argument('--adaptive-warmup', type=int)
     args = parser.parse_args()
+    v5 = args.target_recipe == V5_TARGET_RECIPE
+    if args.adaptive_warmup is None:
+        args.adaptive_warmup = 5 if v5 else 3
+    if v5:
+        args.confident_disagreement = True
+        if (args.epochs <= V5_WARMUP_EPOCHS or args.random_init or args.freeze_backbone
+                or args.tune_last_stage or args.resume_from or args.warm_start or args.weighting != 'source_confidence'):
+            parser.error('V5 requires pretrained full-backbone fine-tuning and its confidence-weighted loss')
+    if args.seed < 0:
+        parser.error('--seed must be nonnegative')
+    if args.orientation is None:
+        args.orientation = 'continuous_yaw_mirror' if args.target_recipe == V5_TARGET_RECIPE else 'none'
     if min(args.epochs, args.interval, args.voxels, args.semantic_samples) < 1:
         parser.error('Epochs, checkpoint interval, and batch limits must be positive')
+    if args.log_every < 0:
+        parser.error('--log-every must be nonnegative')
+    if args.io_workers is not None and args.io_workers < 0:
+        parser.error('--io-workers must be nonnegative')
     if not 0 < args.propagation_share < 1:
         parser.error('--propagation-share must be between 0 and 1')
+    if args.head_only_checkpoints and not args.freeze_backbone:
+        parser.error('--head-only-checkpoints requires --freeze-backbone')
+    rates = (args.backbone_lr, args.head_lr, args.last_stage_lr)
+    if not all(np.isfinite(value) and value > 0 for value in rates):
+        parser.error('Learning rates must be finite and positive')
+    if args.random_init and (args.freeze_backbone or args.tune_last_stage or args.warm_start):
+        parser.error('--random-init trains the full backbone and cannot use --warm-start')
+    if args.warm_start and (not (args.freeze_backbone or args.tune_last_stage)
+                            or args.robust_head != 'off'):
+        parser.error('--warm-start requires a frozen or last-stage student with its original semantic head')
+    if args.resume_from and (args.warm_start or args.freeze_backbone
+                             or args.tune_last_stage or args.robust_head != 'off'):
+        parser.error('--resume-from uses a matching full-backbone student and optimizer')
+    if not 0 <= args.geometry_share <= 1 or (args.geometry_share and not args.freeze_backbone):
+        parser.error('--geometry-share must be in [0, 1] and uses a frozen backbone')
+    if not np.isfinite(args.visual_rank_weight) or args.visual_rank_weight < 0:
+        parser.error('--visual-rank-weight must be finite and nonnegative')
+    variants = sum((bool(args.geometry_share), args.robust_head != 'off', args.confident_disagreement))
+    if args.adaptive_warmup < 0 or variants > 1:
+        parser.error('Use a nonnegative warmup and enable one optional supervision variant at a time')
     args.out.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(2)
     try:
