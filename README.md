@@ -4,6 +4,10 @@
 
 RegPix3D uses multi-granular visual semantics to build 3D masks from registered RGB-D views. ODISE region evidence helps associate candidate masks across views. Local LSeg pixel evidence resolves disputed point membership. The resulting 3D regions provide evidence for one semantic vector and confidence per mesh vertex. A Sonata student learns from these targets and predicts point features from the 3D point cloud at inference.
 
+## V7 training
+
+V7 reuses the V5 pseudo-targets and fine-tunes Sonata with two pointwise terms. Reliability redistributes the teacher loss within each supervision source. Low-confidence points also use consistency between the student's original prediction and its prediction for the same 3D point after color perturbation. [V7 loss and training commands](docs/v7-training.md)
+
 ## V5 method
 
 1. Match ODISE masks across camera groups on shared visible mesh vertices. Use the common vertices to form a core and consult local LSeg features when selecting points for a 3D region.

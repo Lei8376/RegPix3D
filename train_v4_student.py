@@ -13,12 +13,15 @@ import time
 
 import numpy as np
 import torch
-
-from project_paths import V3_ROOT
 from torch import nn
 from torch.nn.functional import normalize
 
+from project_paths import V3_ROOT
 from sonata_full_data import ThermalGuard, save_json, split_lists
+from sonata_reliability_consistency import (
+    CONSISTENCY_STRENGTH, HIGH_CONFIDENCE, LOW_CONFIDENCE, MINIMUM_DISTILLATION,
+    RGB_BIAS_RANGE, RGB_GAIN_RANGE, backward_rgb_consistency, perturb_rgb, reliability_weights,
+)
 from train_sonata_v1_masks import (
     AdaptiveBudget, MIB, SONATA, cleanup, is_cuda_oom, load_backbone, load_scene,
     partition, point_input, tensor,
@@ -31,7 +34,7 @@ from v4_student_geometry import teacher_with_surface_context, trusted_edges
 
 DEFAULT_INPUTS = V3_ROOT
 GIB = 2**30
-ORIENTATION_MODES = ('none', 'yaw', 'yaw_mirror', 'yaw45_mirror', 'continuous_yaw_mirror')
+ORIENTATION_MODES = ('none', 'yaw', 'yaw_mirror', 'yaw45_mirror', 'continuous_yaw_mirror', 'mirror_only')
 V5_TARGET_RECIPE = 'v5-pooled-view-confidence-020'
 V5_WARMUP_EPOCHS = 5
 V5_START_LR_RATIO = .10
@@ -209,15 +212,16 @@ class CheckpointStore:
 
 
 def read_target(root, scene, propagation_share, weighting='source_confidence', geometry_share=0.,
-                robust=False, disagreement=False, visual_rank=False, *, sequential=False, index=None):
+                robust=False, disagreement=False, visual_rank=False, *, sequential=False, index=None,
+                ignore_confidence=False, include_reliability=False, reliability_consistency=False):
     folder = root / scene
     with np.load(folder / 'new-meta.npz', allow_pickle=False) as archive:
         data = {key: archive[key] for key in ('coord', 'color', 'normal')}
-        confidence = archive['confidence']
         propagated = archive['unobserved']
+        confidence = np.ones(len(propagated), np.float32) if ignore_confidence else archive['confidence']
         edges = archive['edges'] if geometry_share else None
     override = folder / 'confidence.npy'
-    has_override = override.is_file()
+    has_override = not ignore_confidence and override.is_file()
     if has_override:
         confidence = np.load(override, allow_pickle=False)
     n = len(data['coord'])
@@ -233,6 +237,10 @@ def read_target(root, scene, propagation_share, weighting='source_confidence', g
             or not ((confidence >= 0) & (confidence <= 1)).all()):
         raise ValueError(f'{scene}: invalid V4 point supervision')
     weight = point_weights(confidence, propagated, weighting, propagation_share)
+    weight_total = float(weight.sum(dtype=np.float64))
+    if reliability_consistency:
+        weight, consistency = reliability_weights(weight, confidence, propagated)
+        data.update(consistency_weight=consistency, rgb_consistency_stats=[])
     if geometry_share:
         if (edges.ndim != 2 or edges.shape[1] != 2 or edges.min(initial=0) < 0
                 or edges.max(initial=-1) >= n or not np.issubdtype(edges.dtype, np.integer)):
@@ -242,12 +250,11 @@ def read_target(root, scene, propagation_share, weighting='source_confidence', g
                                                 confidence, propagated))
     if robust:
         data.update(propagated=propagated, robust_stats=[])
-    if disagreement or visual_rank:
+    if disagreement or visual_rank or include_reliability:
         data.update(confidence=confidence, propagated=propagated)
     if disagreement:
         data['disagreement_stats'] = []
-    weight_total = float(weight.sum(dtype=np.float64))
-    if has_override:
+    if has_override or ignore_confidence or reliability_consistency:
         data['source_weight_budget'] = [
             float(weight[~propagated].sum(dtype=np.float64)) / weight_total,
             float(weight[propagated].sum(dtype=np.float64)) / weight_total,
@@ -331,7 +338,15 @@ def backward_shard(model, point, inverse, data, ids, rng, semantic_samples, geom
     if not torch.isfinite(loss):
         raise FloatingPointError('Nonfinite V4 point distillation loss')
     loss.backward()
-    return float(loss.detach())
+    value = float(loss.detach())
+    if 'rgb_consistency_stats' in data:
+        reference = student.detach()
+        del encoded, student, teacher, errors, loss, semantic
+        consistency = backward_rgb_consistency(model, inverse, voxels, restored, data, ids,
+                                               sampled_ids, reference, sampling_scale / data['weight_total'])
+        data['rgb_consistency_stats'].append(consistency)
+        value += consistency
+    return value
 
 
 def train_scene(model, optimizer, data, budget, thermal, scene_seed, backward):
@@ -340,7 +355,8 @@ def train_scene(model, optimizer, data, budget, thermal, scene_seed, backward):
     for _ in range(12):
         rng = np.random.default_rng(scene_seed)
         pending = deque([all_ids])
-        for key in ('geometry_stats', 'robust_stats', 'disagreement_stats', 'visual_rank_stats'):
+        for key in ('geometry_stats', 'robust_stats', 'disagreement_stats', 'visual_rank_stats',
+                    'rgb_consistency_stats'):
             if key in data:
                 data[key].clear()
         optimizer.zero_grad(set_to_none=True)
@@ -460,8 +476,169 @@ def v5_learning_rate_factor(step, steps_per_epoch, epochs):
         progress = step / max(1, warmup - 1)
         return V5_START_LR_RATIO + (1 - V5_START_LR_RATIO) * progress
     last = steps_per_epoch * epochs - 1
-    progress = (step - warmup + 1) / (last - warmup + 1)
+    progress = min(1., (step - warmup + 1) / (last - warmup + 1))
     return V5_MIN_LR_RATIO + (1 - V5_MIN_LR_RATIO) * (1 + math.cos(math.pi * progress)) / 2.
+
+
+def v5_nominal_rates(step, steps_per_epoch, decay_epochs, base_rates, extension):
+    if extension is not None and step >= extension[0]:
+        first, steps, anchor_rates = extension
+        weight = (1 + math.cos(math.pi * (step - first) / max(1, steps - 1))) / 2
+        return [base * V5_MIN_LR_RATIO + (anchor - base * V5_MIN_LR_RATIO) * weight
+                for base, anchor in zip(base_rates, anchor_rates, strict=True)]
+    factor = v5_learning_rate_factor(step, steps_per_epoch, decay_epochs)
+    return [base * factor for base in base_rates]
+
+
+def v5_pulse_rates(step, first, peak, last, start_rates, peak_rates, end_rates):
+    if step <= peak:
+        left, right = start_rates, peak_rates
+        progress = (step - first) / (peak - first)
+    else:
+        left, right = peak_rates, end_rates
+        progress = (step - peak) / (last - peak)
+    weight = (1 - math.cos(math.pi * progress)) / 2
+    return [a + (b - a) * weight for a, b in zip(left, right, strict=True)]
+
+
+class RecordedV5Rates:
+    """Replay the completed control's optimizer-step schedule for an ablation."""
+
+    names = ('backbone', 'semantic_head')
+
+    def __init__(self, reference, epochs, train):
+        self.reference = reference.resolve()
+        self.settings = json.loads((reference / 'settings.json').read_text())
+        if list(train) != self.settings['train']:
+            raise ValueError('V5 replay requires the same ordered training split')
+        self.steps = len(train)
+        def report(epoch):
+            return json.loads((reference / f'train-epoch-{epoch:04d}.json').read_text())
+
+        reports = [report(e) for e in range(1, epochs + 1)]
+        self.base = [self.settings['backbone_lr'], self.settings['head_lr']]
+        self.decay = self.settings['training_schedule']['epochs']
+        extension = self.settings['cosine_extension']
+        anchor = extension['after_epoch']
+        anchor_rates = [report(anchor)['learning_rates'][name] for name in self.names]
+        self.extension = (anchor * self.steps, (extension['end_epoch'] - anchor) * self.steps, anchor_rates)
+        plans = [json.loads(path.read_text()) for path in sorted(reference.glob('v5-lr-pulse*.json'))]
+        self.pulses = []
+        for plan in sorted(plans, key=lambda x: x['after_epoch']):
+            after = plan['after_epoch']
+            first, peak = after * self.steps, (after + plan['rise_epochs']) * self.steps - 1
+            last = (after + plan['duration_epochs']) * self.steps - 1
+            initial = [report(after)['learning_rates'][name] for name in self.names]
+            top = [plan['peak_lr'][name] for name in self.names]
+            self.pulses.append((first, peak, last, initial, top, self.nominal(last)))
+        self.cycles = json.loads((reference / 'v5-lr-cycles.json').read_text())
+        self.cycle_first = self.cycles['after_epoch'] * self.steps
+        self.cycle_steps = self.cycles['cycle_epochs'] * self.steps
+        self.cycle_peak = self.cycles['rise_epochs'] * self.steps - 1
+        self.cycle_floor = self.nominal(self.cycle_first - 1)
+        self.cycle_top = [self.cycles['peak_lr'][name] for name in self.names]
+        for e, row in enumerate(reports, 1):
+            if row['optimizer_steps'] != e * self.steps:
+                raise ValueError(f'V5 epoch {e} has a different optimizer step count')
+            for field, step in (('initial_learning_rates', (e - 1) * self.steps),
+                                ('learning_rates', e * self.steps - 1)):
+                measured = [row[field][name] for name in self.names]
+                np.testing.assert_allclose(self(step), measured, rtol=1e-10, atol=0,
+                                           err_msg=f'V5 LR replay mismatch at epoch {e}, field {field}')
+        self.record = dict(reference=str(self.reference), epochs=epochs, steps_per_epoch=self.steps,
+                           pulse_start_epochs=[p['after_epoch'] for p in plans],
+                           cycles_start_epoch=self.cycles['after_epoch'],
+                           rates_sha256=sha256(json.dumps([self.base, self.decay, self.extension, self.pulses,
+                                                          self.cycles], sort_keys=True).encode()).hexdigest())
+
+    def nominal(self, step):
+        return v5_nominal_rates(step, self.steps, self.decay, self.base, self.extension)
+
+    def __call__(self, step):
+        if step >= self.cycle_first:
+            position = (step - self.cycle_first) % self.cycle_steps
+            return v5_pulse_rates(position, 0, self.cycle_peak, self.cycle_steps - 1,
+                                  self.cycle_floor, self.cycle_top, self.cycle_floor)
+        for pulse in self.pulses:
+            if pulse[0] <= step <= pulse[2]:
+                return v5_pulse_rates(step, *pulse)
+        return self.nominal(step)
+
+
+class ReliabilityLRCycles:
+    """Start independent cosine cycles at a completed reliability checkpoint."""
+
+    def __init__(self, plan, run, start, end, steps, names):
+        after, period, rise = (plan[key] for key in ('after_epoch', 'cycle_epochs', 'rise_epochs'))
+        if (not all(type(value) is int for value in (after, period, rise))
+                or not 0 < after <= start < end or not 1 <= rise < period):
+            raise ValueError('Invalid reliability learning-rate cycle or missing anchor checkpoint')
+        anchor = json.loads((run / f'train-epoch-{after:04d}.json').read_text())
+        if anchor['epoch'] != after or anchor['optimizer_steps'] != after * steps:
+            raise ValueError('Learning-rate cycle anchor must contain a complete epoch')
+        self.names = names
+        self.after = after
+        self.first = after * steps
+        self.period = period * steps
+        self.peak_step = rise * steps - 1
+        self.last_step = self.period - 1
+        self.initial = [anchor['learning_rates'][name] for name in names]
+        self.peak = [plan['peak_lr'][name] for name in names]
+        self.floor = [plan['floor_lr'][name] for name in names]
+        if (not self.peak_step or self.peak_step >= self.last_step
+                or not all(math.isfinite(top) and 0 < low and current < top
+                           and (low <= current or math.isclose(low, current, rel_tol=1e-12))
+                           for low, current, top in zip(self.floor, self.initial, self.peak, strict=True))):
+            raise ValueError('Cycle floor and peak must bracket the saved anchor learning rate')
+        self.record = dict(plan, anchor_lr=dict(zip(names, self.initial, strict=True)))
+
+    def __call__(self, step):
+        cycle, position = divmod(step - self.first, self.period)
+        start = self.initial if cycle == 0 else self.floor
+        return v5_pulse_rates(position, 0, self.peak_step, self.last_step, start, self.peak, self.floor)
+
+    def status(self, step):
+        cycle, position = divmod(step - self.first, self.period)
+        phase = {self.peak_step: 'peak', self.last_step: 'floor'}.get(
+            position, 'rising' if position < self.peak_step else 'decay')
+        return dict(cycle=cycle + 1, phase=phase, after_epoch=self.after,
+                    position=position + 1, total_steps=self.period)
+
+
+def load_reliability_lr_cycles(run, start, end, steps, names):
+    paths = sorted(run.glob('reliability-lr-cycles-*.json'))
+    original = run / 'reliability-lr-cycles.json'
+    if original.is_file():
+        paths.insert(0, original)
+    available = {}
+    for path in paths:
+        plan = json.loads(path.read_text())
+        after = plan['after_epoch']
+        if type(after) is not int or not 0 < after < end:
+            raise ValueError(f'Invalid checkpoint anchor in {path}')
+        if after in available:
+            raise ValueError(f'Multiple learning-rate plans for epoch {after}')
+        available[after] = plan, path
+    eligible = [after for after in available if after <= start]
+    if not eligible or start == end:
+        return None
+    plan, path = available[max(eligible)]
+    cycles = ReliabilityLRCycles(plan, run, start, end, steps, names)
+    cycles.record['source'] = path.name
+    return cycles
+
+
+def load_v5_lr_cycles(path, args, v5):
+    if not path.is_file():
+        return None
+    if not v5 or args.extend_cosine_after is None or args.stop_after_epoch is not None:
+        raise ValueError('V5 learning-rate cycles require an unrestricted V5 cosine extension')
+    plan = json.loads(path.read_text())
+    after, period, rise, count = (plan[key] for key in ('after_epoch', 'cycle_epochs', 'rise_epochs', 'cycles'))
+    if (not all(type(value) is int for value in (after, period, rise, count))
+            or after != args.epochs or count < 1 or not 1 <= rise < period):
+        raise ValueError('Invalid V5 learning-rate cycle configuration')
+    return plan
 
 
 def v5_disagreement_strength(epoch, warmup):
@@ -495,9 +672,11 @@ def scene_orientation(seed, mode):
         return 0, False
     # Keep the original training randomness independent of this augmentation.
     rng = np.random.default_rng([seed, 77657] if isinstance(seed, int) else seed)
-    if mode == 'continuous_yaw_mirror':
+    if mode in ('continuous_yaw_mirror', 'mirror_only'):
+        # Consume the same draws so the rotation ablation keeps each scene's reflection.
         angle = float(rng.uniform(-math.pi, math.pi)) if rng.random() < .5 else 0.
-        return angle, rng.random() < .5
+        mirror = rng.random() < .5
+        return angle if mode == 'continuous_yaw_mirror' else 0., mirror
     angles = 8 if mode == 'yaw45_mirror' else 4
     turns = 0 if rng.random() < .5 else int(rng.integers(1, angles))
     mirror = mode in ('yaw_mirror', 'yaw45_mirror') and rng.random() < .5
@@ -540,14 +719,27 @@ def checkpoint_digest(path):
     return digest.hexdigest()
 
 
+def validation_due(epoch, end_epoch, checkpoint_interval, evaluation_interval):
+    if evaluation_interval is not None:
+        return epoch % evaluation_interval == 0
+    return epoch % checkpoint_interval == 0 or epoch == end_epoch
+
+
 def run(args):
     v5 = args.target_recipe == V5_TARGET_RECIPE
+    end_epoch = args.stop_after_epoch or args.epochs
+    cycles = load_v5_lr_cycles(args.out / 'v5-lr-cycles.json', args, v5)
+    if cycles is not None:
+        end_epoch += cycles['cycle_epochs'] * cycles['cycles']
     official = split_lists()
     plan = json.loads(args.plan.read_text()) if args.plan else official
     train, val = plan['train'], plan['val']
     for name, scenes in (('train', train), ('val', val)):
         if not scenes or len(scenes) != len(set(scenes)) or not set(scenes) <= set(official[name]):
             raise ValueError(f'Expected unique official {name} scenes')
+    controlled_loss = args.v6_confidence_ablation or args.reliability_consistency
+    replay_epochs = args.epochs if args.reliability_consistency else end_epoch
+    rates = RecordedV5Rates(args.v5_reference_run, replay_epochs, train) if args.v5_reference_run else None
     if args.wait_for_export:
         wait_for_teacher(args, train)
     missing = [s for s in train if not all((args.targets / s / name).is_file()
@@ -559,15 +751,19 @@ def run(args):
             metadata = json.loads((args.targets / scene / 'ready.json').read_bytes())
             if metadata.get('scene') != scene or metadata.get('recipe') != args.target_recipe:
                 raise ValueError(f'{scene}: expected target recipe {args.target_recipe}')
-            if args.target_recipe == V5_TARGET_RECIPE and not (
+            if args.target_recipe == V5_TARGET_RECIPE and not args.v6_confidence_ablation and not (
                     args.targets / scene / 'confidence.npy').is_file():
                 raise FileNotFoundError(f'{scene}: missing V5 point confidence')
 
-    validation = ValidationScenes(args.inputs / 'validation', val)
+    validation_names = json.loads(args.validation_manifest.read_text())['scenes'] if args.validation_manifest else val
+    if (not validation_names or len(validation_names) != len(set(validation_names))
+            or not set(validation_names) <= set(val)):
+        raise ValueError('Validation manifest must contain unique official val scenes from the training plan')
+    validation = ValidationScenes(args.inputs / 'validation', validation_names)
     boundaries = None
     if args.validation_boundaries:
         boundaries = {}
-        for scene in val:
+        for scene in validation_names:
             with np.load(args.validation_boundaries / f'{scene}.npz', allow_pickle=False) as archive:
                 boundaries[scene] = {n: archive[n] for n in ('20', '200')}
     with np.load(args.inputs / 'inputs/joint-projection.npz', allow_pickle=False) as archive:
@@ -600,6 +796,11 @@ def run(args):
         settings['visual_rank_weight'] = args.visual_rank_weight
     if args.validation_boundaries:
         settings['validation_boundaries'] = str(args.validation_boundaries.resolve())
+    if args.validation_manifest:
+        settings['validation_scenes'] = validation_names
+    validation_output = args.validation_output or args.out
+    if args.validation_output:
+        settings['validation_output'] = str(validation_output.resolve())
     if backbone_sha256 is not None:
         settings.update(checkpoint_format='head-only', frozen_backbone_sha256=backbone_sha256)
     if args.tune_last_stage:
@@ -615,7 +816,7 @@ def run(args):
         settings['orientation'] = args.orientation
     if v5:
         settings.update(
-            training_schedule=dict(epochs=args.epochs, unit='optimizer_step',
+            training_schedule=dict(epochs=args.lr_decay_epochs or args.epochs, unit='optimizer_step',
                                    warmup_epochs=V5_WARMUP_EPOCHS, warmup_start_ratio=V5_START_LR_RATIO,
                                    minimum_ratio=V5_MIN_LR_RATIO, decay='cosine'),
             student_adaptation=dict(warmup_epochs=args.adaptive_warmup,
@@ -626,20 +827,56 @@ def run(args):
             optimizer=dict(name='AdamW', betas=[.9, .999], eps=1e-8,
                            weight_decay=.01, gradient_clip_norm=5.),
         )
+    if args.extend_cosine_after:
+        settings['cosine_extension'] = dict(after_epoch=args.extend_cosine_after, end_epoch=args.epochs)
+    if rates is not None:
+        keys = ('train', 'val', 'targets', 'inputs', 'weights', 'seed', 'voxel_budget', 'semantic_samples',
+                'propagation_share', 'backbone_lr', 'head_lr', 'freeze_backbone', 'geometry_share',
+                'target_recipe', 'orientation', 'training_schedule', 'random_streams', 'optimizer')
+        if args.v6_confidence_ablation:
+            keys += ('interval',)
+        for key in keys:
+            if settings[key] != rates.settings[key]:
+                raise ValueError(f'Confidence ablation must match the V5 control for {key}')
+        settings['learning_rate_replay'] = rates.record
+    if controlled_loss:
+        settings['student_adaptation'] = dict(enabled=False)
+    if args.reliability_consistency:
+        settings.update(loss_ablation='reliability_weighted_distillation_with_same_point_rgb_consistency',
+                        reliability_consistency=dict(confidence_knots=[LOW_CONFIDENCE, HIGH_CONFIDENCE],
+                            distillation_floor=MINIMUM_DISTILLATION, strength=CONSISTENCY_STRENGTH,
+                            rgb_gain_range=list(RGB_GAIN_RANGE), rgb_bias_range=list(RGB_BIAS_RANGE)))
+    elif args.v6_confidence_ablation:
+        settings['loss_ablation'] = 'source_equal_without_point_confidence_or_student_adaptation'
     settings_path = args.out / 'settings.json'
     storage = [[str(path), bytes_reserved // GIB] for path, bytes_reserved in store.locations]
     if settings_path.exists():
         previous = json.loads(settings_path.read_text())
         saved_settings = {key: previous.get(key) for key in settings}
-        if (saved_settings != settings or previous.get('checkpoints') != str(store.index)
+        if args.reliability_consistency:
+            saved_settings['interval'] = settings['interval']
+            if ('validation_output' not in previous and args.validation_manifest
+                    and validation_output.resolve() != args.out.resolve()):
+                for key in ('validation_output', 'validation_scenes'):
+                    saved_settings[key] = settings[key]
+        if args.extend_cosine_after and 'cosine_extension' not in previous:
+            latest = store.existing()
+            if not latest or latest[-1].stem != f'epoch-{args.extend_cosine_after:04d}':
+                raise ValueError('Cosine extension must start at the latest saved checkpoint')
+            saved_settings['cosine_extension'] = settings['cosine_extension']
+        if previous.get('cosine_extension') and not args.extend_cosine_after:
+            raise ValueError('Resume with the recorded cosine extension')
+        if (saved_settings != settings or ('validation_output' in previous and not args.validation_output)
+                or previous.get('checkpoints') != str(store.index)
                 or previous.get('checkpoint_locations', []) != storage):
             raise ValueError('V4 training settings differ from the saved run')
     elif store.existing() or any(next(root.glob('epoch-*.pth'), None) for root, _ in store.locations):
         raise ValueError('Checkpoint directory already belongs to another run')
     store.initialize()
     checkpoints = store.existing()
-    save_json(settings_path, dict(settings, epochs=args.epochs,
-                                  checkpoints=str(store.index), checkpoint_locations=storage))
+    save_json(settings_path, dict(settings, epochs=end_epoch,
+                                  checkpoints=str(store.index), checkpoint_locations=storage,
+                                  evaluation_interval=args.eval_interval or args.interval))
 
     torch.manual_seed(args.seed)
     torch.cuda.manual_seed_all(args.seed)
@@ -671,7 +908,7 @@ def run(args):
         base_rates.append(args.last_stage_lr)
     if checkpoints:
         start = activate_state(checkpoints[-1], model, optimizer, backbone_sha256=backbone_sha256)
-    if start > args.epochs:
+    if start > end_epoch:
         raise ValueError('Requested training end precedes the latest checkpoint')
     lr_schedule = load_lr_schedule(args.out / 'lr-schedule.json')
     if v5 and lr_schedule is not None:
@@ -681,6 +918,52 @@ def run(args):
         progress = json.loads(progress_file.read_text())
         if progress.get('optimizer_steps') != start * len(train):
             raise ValueError('V5 checkpoint and optimizer step log disagree')
+    reliability_cycles = None
+    if args.reliability_consistency:
+        reliability_cycles = load_reliability_lr_cycles(args.out, start, end_epoch, len(train), group_names)
+    extension = None
+    if args.extend_cosine_after:
+        anchor = json.loads((args.out / f'train-epoch-{args.extend_cosine_after:04d}.json').read_text())
+        anchor_rates = [anchor['learning_rates'][name] for name in group_names]
+        extension_first_step = args.extend_cosine_after * len(train)
+        extension_steps = (args.epochs - args.extend_cosine_after) * len(train)
+        extension = (extension_first_step, extension_steps, anchor_rates)
+    pulse_config = None
+    pulse = None
+    if cycles is not None:
+        cycle_first_step = cycles['after_epoch'] * len(train)
+        cycle_steps = cycles['cycle_epochs'] * len(train)
+        cycle_peak_step = cycles['rise_epochs'] * len(train) - 1
+        cycle_floor_rates = v5_nominal_rates(cycle_first_step - 1, len(train),
+                                            args.lr_decay_epochs or args.epochs, base_rates, extension)
+        cycle_peak_rates = [cycles['peak_lr'][name] for name in group_names]
+        if not all(math.isfinite(peak) and floor < peak <= base for peak, floor, base
+                   in zip(cycle_peak_rates, cycle_floor_rates, base_rates, strict=True)):
+            raise ValueError('Invalid V5 cycle peak learning rates')
+    pulse_path = args.out / 'v5-lr-pulse.json'
+    decay_epochs = args.lr_decay_epochs or args.epochs
+    if pulse_path.is_file():
+        if not v5 or extension is None:
+            raise ValueError('V5 learning-rate pulse requires a V5 cosine extension')
+        pulse_config = json.loads(pulse_path.read_text())
+        after, rise, duration = (pulse_config[k] for k in ('after_epoch', 'rise_epochs', 'duration_epochs'))
+        if (not all(type(x) is int for x in (after, rise, duration))
+                or not args.extend_cosine_after <= after <= start
+                or not 1 <= rise < duration or after + duration > args.epochs):
+            raise ValueError('Invalid learning-rate pulse interval or missing initiating checkpoint')
+        first = after * len(train)
+        peak = (after + rise) * len(train) - 1
+        last = (after + duration) * len(train) - 1
+        record = json.loads((args.out / f'train-epoch-{after:04d}.json').read_text())
+        if record.get('optimizer_steps') != first:
+            raise ValueError('Learning-rate pulse does not match its initiating epoch')
+        start_rates = [record['learning_rates'][name] for name in group_names]
+        end_rates = v5_nominal_rates(last, len(train), decay_epochs, base_rates, extension)
+        peak_rates = [pulse_config['peak_lr'][name] for name in group_names]
+        if not all(math.isfinite(top) and max(a, b) < top <= base for top, a, b, base
+                   in zip(peak_rates, start_rates, end_rates, base_rates, strict=True)):
+            raise ValueError('Invalid peak learning rates')
+        pulse = (first, peak, last, start_rates, peak_rates, end_rates)
     thermal = ThermalGuard()
     resume_budget = args.voxels
     resume_log = args.out / f'train-epoch-{start:04d}.json'
@@ -702,23 +985,27 @@ def run(args):
                           f3d_index=str(index) if index is not None else None,
                           start_epoch=start, initialization='random' if args.random_init else 'sonata-pretrained',
                           lr_schedule=lr_schedule,
+                          v5_lr_pulse=pulse_config,
+                          v5_lr_cycles=cycles, v5_learning_rate_replay=rates.record if rates else None,
+                          reliability_lr_cycles=reliability_cycles.record if reliability_cycles else None,
                           tunable_backbone_parameters=sum(
                               p.numel() for p in model.backbone.parameters() if p.requires_grad)
                           )), flush=True)
 
     def status(phase, epoch, **extra):
         save_json(args.out / 'status.json', dict(phase=phase, epoch=epoch,
-                                                total_epochs=args.epochs, **extra))
+                                                total_epochs=end_epoch, **extra))
 
     def validate(epoch):
         status('evaluation', epoch, validation_scenes=len(validation))
-        evaluate(model, validation, banks, subsets, thermal, args.out, epoch,
+        evaluate(model, validation, banks, subsets, thermal, validation_output, epoch,
                  boundary_masks=boundaries)
 
-    if checkpoints and not (args.out / f'eval-epoch-{start:04d}.json').is_file():
+    if (checkpoints and (args.eval_interval is None or validation_due(start, end_epoch, args.interval, args.eval_interval))
+            and not (validation_output / f'eval-epoch-{start:04d}.json').is_file()):
         validate(start)
-    continuous_orientation = args.orientation == 'continuous_yaw_mirror'
-    for epoch in range(start + 1, args.epochs + 1):
+    continuous_orientation = args.orientation in ('continuous_yaw_mirror', 'mirror_only')
+    for epoch in range(start + 1, end_epoch + 1):
         begin = time.monotonic()
         if lr_schedule is not None:
             factor = learning_rate_factor(epoch, lr_schedule)
@@ -742,6 +1029,7 @@ def run(args):
                            disagreement_strength=strength, visual_rank_weight=args.visual_rank_weight,
                            audit_sources=v5)
         losses = []
+        consistency_losses = []
         angles = 8 if args.orientation == 'yaw45_mirror' else 4
         if continuous_orientation:
             angles = None
@@ -751,12 +1039,15 @@ def run(args):
         geometry_stats = []
         weight_shifts = []
         source_budgets = []
+        lr_cycle_status = {}
         initial_learning_rates = None
         peak = 0.
         reader = partial(read_target, args.targets, propagation_share=args.propagation_share,
                          weighting=args.weighting, geometry_share=args.geometry_share,
                          robust=args.robust_head != 'off', disagreement=disagreement,
-                         visual_rank=bool(args.visual_rank_weight), index=index)
+                         visual_rank=bool(args.visual_rank_weight), index=index,
+                         ignore_confidence=args.v6_confidence_ablation,
+                         reliability_consistency=args.reliability_consistency)
         order_seed = [args.seed, epoch, 0] if v5 else args.seed + epoch
         order = np.random.default_rng(order_seed).permutation(train)
         data_wait = 0.
@@ -770,16 +1061,28 @@ def run(args):
                 dense_fallbacks.append(scene)
             if v5:
                 update = (epoch - 1) * len(train) + len(losses)
-                factor = v5_learning_rate_factor(update, len(train), args.epochs)
-                for group, base in zip(optimizer.param_groups, base_rates, strict=True):
-                    group['lr'] = base * factor
+                if reliability_cycles and update >= reliability_cycles.first:
+                    step_rates = reliability_cycles(update)
+                    lr_cycle_status = {'learning_rate_cycle': reliability_cycles.status(update)}
+                elif rates is not None:
+                    step_rates = rates(update)
+                elif cycles is not None and update >= cycle_first_step:
+                    position = (update - cycle_first_step) % cycle_steps
+                    step_rates = v5_pulse_rates(position, 0, cycle_peak_step, cycle_steps - 1,
+                                                cycle_floor_rates, cycle_peak_rates, cycle_floor_rates)
+                elif pulse is not None and pulse[0] <= update <= pulse[2]:
+                    step_rates = v5_pulse_rates(update, *pulse)
+                else:
+                    step_rates = v5_nominal_rates(update, len(train), decay_epochs, base_rates, extension)
+                for group, rate in zip(optimizer.param_groups, step_rates, strict=True):
+                    group['lr'] = rate
                 learning_rates = {name: group['lr'] for name, group in
                                   zip(group_names, optimizer.param_groups, strict=True)}
                 if initial_learning_rates is None:
                     initial_learning_rates = learning_rates
                 source_budgets.append(data['source_weight_budget'])
             status('training', epoch, scene=scene, step=pos, steps_per_epoch=len(train),
-                   learning_rates=learning_rates)
+                   learning_rates=learning_rates, **lr_cycle_status)
             if v5:
                 scene_key = [args.seed, epoch, indices[scene]]
                 seed = [*scene_key, 1]
@@ -791,9 +1094,14 @@ def run(args):
             turns, mirror = scene_orientation(orientation_seed, args.orientation)
             rotation_bin = int(turns != 0.) if continuous_orientation else turns
             orientation_counts[rotation_bin, int(mirror)] += 1
-            loss, peak_mib = train_scene(model, optimizer, rotate_scene(data, turns, mirror, angles),
-                                         budget, thermal, seed, backward)
+            oriented = rotate_scene(data, turns, mirror, angles)
+            if args.reliability_consistency:
+                oriented['perturbed_color'] = perturb_rgb(oriented['color'], [*scene_key, 11])
+            loss, peak_mib = train_scene(model, optimizer, oriented, budget, thermal, seed, backward)
             losses.append(loss)
+            if args.reliability_consistency:
+                consistency_losses.append(sum(oriented['rgb_consistency_stats']))
+            del oriented
             peak = max(peak, peak_mib)
             if args.geometry_share:
                 geometry_stats.extend(data['geometry_stats'])
@@ -808,9 +1116,13 @@ def run(args):
             if args.log_every and (pos % args.log_every == 0 or pos == len(order)):
                 average = float(np.mean(losses[-args.log_every:]))
                 row = dict(epoch=epoch, step=pos, loss=average, semantic_loss=average)
+                if consistency_losses:
+                    row['rgb_consistency_loss'] = float(np.mean(consistency_losses[-args.log_every:]))
+                    row['semantic_loss'] -= row['rgb_consistency_loss']
                 if v5:
                     row.update(learning_rates=learning_rates, optimizer_steps=update + 1,
                                adaptive_strength=strength)
+                row.update(lr_cycle_status)
                 if auxiliary_losses:
                     row['semantic_loss'] -= float(np.mean(auxiliary_losses[-args.log_every:]))
                 if rank_stats:
@@ -826,6 +1138,10 @@ def run(args):
                    voxel_limit=budget.limit, cuda_oom_retries=budget.ooms,
                    learning_rates=learning_rates,
                    seconds=time.monotonic() - begin)
+        row.update(lr_cycle_status)
+        if consistency_losses:
+            row['rgb_consistency_loss'] = float(np.mean(consistency_losses))
+            row['semantic_loss'] -= row['rgb_consistency_loss']
         if args.orientation != 'none' or args.resume_from:
             row['orientation_counts'] = orientation_counts.tolist()
             if continuous_orientation:
@@ -872,10 +1188,11 @@ def run(args):
                        geometry_mean_share=influence / max(1, changed))
         save_json(args.out / f'train-epoch-{epoch:04d}.json', row)
         print(json.dumps(row), flush=True)
-        if epoch % args.interval == 0 or epoch == args.epochs:
+        if epoch % args.interval == 0 or epoch == end_epoch:
             store.save(model, optimizer, epoch)
+        if validation_due(epoch, end_epoch, args.interval, args.eval_interval):
             validate(epoch)
-    status('completed', args.epochs, **thermal.summary())
+    status('completed', end_epoch, **thermal.summary())
 
 
 def main():
@@ -889,12 +1206,19 @@ def main():
     parser.add_argument('--wait-for-export', type=Path, help='Start only after the full teacher export is scored')
     parser.add_argument('--inputs', type=Path, default=DEFAULT_INPUTS)
     parser.add_argument('--validation-boundaries', type=Path)
+    parser.add_argument('--validation-manifest', type=Path,
+                        help='Evaluate the fixed official validation scenes listed in the manifest')
+    parser.add_argument('--validation-output', type=Path,
+                        help='Directory for validation reports when the evaluation protocol changes')
     initialization = parser.add_mutually_exclusive_group()
     initialization.add_argument('--weights', type=Path, default=SONATA / 'inputs/sonata.pth')
     initialization.add_argument('--random-init', action='store_true',
                                 help='Train the Sonata architecture from random initialization')
     parser.add_argument('--epochs', type=int, required=True)
+    parser.add_argument('--stop-after-epoch', type=int, help='Stop at this epoch within the configured LR horizon')
+    parser.add_argument('--lr-decay-epochs', type=int, help='V5 cosine horizon; hold the floor thereafter')
     parser.add_argument('--interval', type=int, default=5)
+    parser.add_argument('--eval-interval', type=int, help='Evaluate every N epochs independently of checkpoint saves')
     parser.add_argument('--log-every', type=int, default=20, metavar='SCENES',
                         help='Log a rolling mean loss after this many scenes (0 disables step logging)')
     parser.add_argument('--seed', type=int, default=1463)
@@ -924,19 +1248,43 @@ def main():
     parser.add_argument('--geometry-share', type=float, default=0.,
                         help='Maximum local donor contribution to a weak point target')
     parser.add_argument('--target-recipe', help='Require this recipe identifier in every target manifest')
+    loss_control = parser.add_mutually_exclusive_group()
+    loss_control.add_argument('--v6-confidence-ablation', action='store_true',
+                        help='Keep V5 source budgets and use equal weights within each source')
+    loss_control.add_argument('--reliability-consistency', action='store_true',
+                        help='Use the validated low-confidence downweighting and same-point RGB consistency loss')
+    parser.add_argument('--v5-reference-run', type=Path, help='Replay the recorded V5 learning-rate schedule')
     parser.add_argument('--robust-head', choices=('off', 'auxiliary', 'adaptive'), default='off')
     parser.add_argument('--confident-disagreement', action='store_true')
     parser.add_argument('--visual-rank-weight', type=float, default=0.,
                         help='Weight for a teacher-derived visual feature ranking margin')
     parser.add_argument('--adaptive-warmup', type=int)
+    parser.add_argument('--extend-cosine-after', type=int, help='Continue from this V5 epoch LR down to the floor at --epochs')
     args = parser.parse_args()
+    if args.stop_after_epoch is not None and not 0 < args.stop_after_epoch <= args.epochs:
+        parser.error('--stop-after-epoch must be within --epochs')
+    if args.extend_cosine_after is not None and not (args.target_recipe == V5_TARGET_RECIPE
+            and 0 < args.extend_cosine_after < (args.lr_decay_epochs or args.epochs) <= args.epochs):
+        parser.error('Invalid V5 cosine extension interval')
     v5 = args.target_recipe == V5_TARGET_RECIPE
+    controlled_loss = args.v6_confidence_ablation or args.reliability_consistency
+    if controlled_loss:
+        if (not v5 or (args.v6_confidence_ablation and (args.v5_reference_run is None or args.resume_from))
+                or (args.extend_cosine_after and args.v5_reference_run)
+                or args.confident_disagreement or args.robust_head != 'off' or args.geometry_share
+                or args.visual_rank_weight):
+            parser.error('Controlled losses require V5 targets and exclude optional supervision variants; '
+                         'the V6 ablation additionally requires recorded V5 rates')
+        args.weighting = 'source_equal'
+    elif args.v5_reference_run is not None:
+        parser.error('--v5-reference-run requires a controlled loss variant')
     if args.adaptive_warmup is None:
         args.adaptive_warmup = 5 if v5 else 3
     if v5:
-        args.confident_disagreement = True
+        args.confident_disagreement = not controlled_loss
         if (args.epochs <= V5_WARMUP_EPOCHS or args.random_init or args.freeze_backbone
-                or args.tune_last_stage or args.resume_from or args.warm_start or args.weighting != 'source_confidence'):
+                or args.tune_last_stage or args.warm_start
+                or (not controlled_loss and args.weighting != 'source_confidence')):
             parser.error('V5 requires pretrained full-backbone fine-tuning and its confidence-weighted loss')
     if args.seed < 0:
         parser.error('--seed must be nonnegative')
@@ -944,6 +1292,8 @@ def main():
         args.orientation = 'continuous_yaw_mirror' if args.target_recipe == V5_TARGET_RECIPE else 'none'
     if min(args.epochs, args.interval, args.voxels, args.semantic_samples) < 1:
         parser.error('Epochs, checkpoint interval, and batch limits must be positive')
+    if args.eval_interval is not None and args.eval_interval < 1:
+        parser.error('--eval-interval must be positive')
     if args.log_every < 0:
         parser.error('--log-every must be nonnegative')
     if args.io_workers is not None and args.io_workers < 0:

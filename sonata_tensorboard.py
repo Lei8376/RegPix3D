@@ -27,7 +27,7 @@ def loss_values(row):
         values['train/mask_loss_raw'] = row['raw_mask_loss']
     if 'raw_pair_loss' in row:
         values.update({'train/pair_loss_raw':row['raw_pair_loss'], 'train/pair_loss':row['pair_loss']})
-    for key in ('visual_rank_loss', 'visual_rank_loss_raw'):
+    for key in ('visual_rank_loss', 'visual_rank_loss_raw', 'rgb_consistency_loss'):
         if key in row:
             values[f'train/{key}'] = row[key]
     for key in ('applied_mask_weight', 'separation_weight', 'similar_negative_scale',
