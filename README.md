@@ -19,11 +19,11 @@ Set the paths in the [example configuration](configs/evaluate_semantics.json).
 | Validation list | The official ScanNet `scannetv2_val.txt` |
 | Prepared input root | `validation/<scene>.npz` with `coord`, `color`, `normal`, `truth20`, and `truth200` in common vertex order |
 | Text queries | `inputs/joint-projection.npz` with the common `query` bank and `inputs/eval-text-banks.npz` with ScanNet200 `head`, `common`, and `tail` masks |
-| Checkpoint | The complete saved V6 student, including its Sonata backbone and semantic projector |
+| Checkpoint | The saved epoch-230 student, including its Sonata backbone and semantic projector |
 | RGB-D readout | Per-scene `f3d_idx`, `label20`, `cosine20`, `label200`, and `cosine200` arrays. Legacy caches store the cosine arrays as `confidence20` and `confidence200`. |
 | Query digest | The SHA-256 of the exact `joint-projection.npz` used for the cached RGB-D readout |
 
-The V6 weights were trained with pointwise cosine distillation. Inference
+The mainline weights were trained with pointwise cosine distillation. Inference
 applies four steps of equal-weight feature propagation for each of five 3D
 orientations. Each point retains the highest text cosine across orientations
 and initially selects the higher scoring branch where RGB-D observations exist.
@@ -36,8 +36,6 @@ The evaluator reports pure 3D and RGB-D/3D results.
 It excludes GT ignore and reports mIoU and mAcc for ScanNet20 and ScanNet200,
 including Head, Common, and Tail.
 
-The [historical V6 Epoch 230 scores](docs/no-confidence-evaluation.md) correspond
-to feature averaging across five orientations with zero propagation. Set
-`orientation_fusion` to `mean`, `propagation_steps` to `0`, and `branch_vote`
-to `false` for that protocol. The evaluation record also includes the
-four-step branch-voting results from the same checkpoint.
+The main branch uses the no-confidence workflow. The separate
+`v-use-confidence` branch uses a point confidence head to weight each of the
+four propagation steps. [Validation results and settings](docs/evaluation.md)
