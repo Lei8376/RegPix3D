@@ -1,4 +1,4 @@
-"""Evaluate semantic distillation checkpoints on official ScanNet validation scenes."""
+"""Evaluate a saved Sonata semantic checkpoint on official ScanNet validation scenes."""
 import argparse
 from hashlib import file_digest, sha256
 import json
@@ -9,10 +9,8 @@ import torch
 from torch.nn.functional import normalize
 
 from point_transformer_v3 import PointTransformerV3
-from sonata_full_data import ThermalGuard, save_json, split_lists
-from train_sonata_v1_masks import counts, load_scene, metrics
-from train_sonata_v3_student_pilot import Student
-from semantic_inference import predict
+from inference_io import ThermalGuard, counts, load_validation_scene, metrics, save_json, validation_scenes
+from semantic_inference import Student, predict
 
 
 @torch.inference_mode()
@@ -31,7 +29,7 @@ def main():
     fusion = config.get('orientation_fusion', 'select')
     if fusion not in ('select', 'mean'):
         raise ValueError('orientation_fusion must be select or mean')
-    official = sorted(split_lists()['val'])
+    official = validation_scenes(Path(config['validation_list']).expanduser())
     scenes = args.scenes or official
     if not scenes or len(set(scenes)) != len(scenes) or set(scenes)-set(official):
         raise ValueError('Expected unique official validation scenes')
@@ -74,9 +72,7 @@ def main():
             save_json(output/'status.json', dict(phase='evaluating',completed=completed,total=len(scenes),scene=scene))
             path = folder/f'{scene}.json'
             if not path.exists():
-                data = load_scene(root/'validation'/f'{scene}.npz',False)
-                if 'coord200' in data:
-                    raise ValueError(f'{scene}: paired RGB-D readout requires a shared vertex order')
+                data = load_validation_scene(root/'validation'/f'{scene}.npz')
                 predictions = predict(student, data, banks, thermal, official.index(scene), fusion, steps)
                 row = {}
                 with np.load(rgb/f'{scene}.npz',allow_pickle=False) as archive:

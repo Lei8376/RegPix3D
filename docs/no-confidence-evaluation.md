@@ -1,6 +1,7 @@
 # Historical V6 validation
 
-The V6 Epoch 230 weights were trained with source-normalized pointwise cosine distillation on the pooled semantic field. The following values are the existing official 312-scene results. Both columns use five-orientation mean features and zero feature propagation.
+The following values are the existing official 312-scene V6 Epoch 230 results.
+Both columns use five-orientation mean features and zero feature propagation.
 
 | Group | 3D mIoU / mAcc | RGB-D / 3D selection mIoU / mAcc |
 |---|---:|---:|

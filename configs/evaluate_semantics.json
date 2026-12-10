@@ -1,4 +1,5 @@
 {
+  "validation_list": "data/datasets/scannet/scannet_3d/scannetv2_val.txt",
   "inputs": "data/datasets/regpix3d-inputs",
   "checkpoint": "weights/v-no-confience/epoch-0230.pth",
   "rgb_readout": "data/rgb-readout",

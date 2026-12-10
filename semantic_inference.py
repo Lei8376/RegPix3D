@@ -1,14 +1,16 @@
 """Four-step equal-weight propagation and multi-orientation 3D inference."""
 from collections import deque
+import gc
 
 import numpy as np
+import point_transformer_v3 as ptv3
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 import torch
+from torch import nn
 from torch.nn.functional import normalize
 
-from train_sonata_v1_masks import cleanup, is_cuda_oom, partition, point_input
-
+GRID = .02
 BLOCK = 2048
 RADIUS = .12
 SURFACE_GRID = .08
@@ -16,6 +18,45 @@ SURFACE_RADIUS = .35
 SURFACE_NEIGHBORS = 12
 SEED = 114514
 VOTES = 5
+
+
+class Student(nn.Module):
+    def __init__(self, backbone):
+        super().__init__()
+        self.backbone = backbone
+        self.semantic = nn.Linear(backbone.feature_channels, 768)
+
+    def encode(self, point):
+        result = ptv3.upcast(self.backbone(point))
+        if not torch.equal(result.grid_coord, point.grid_coord):
+            raise ValueError('Sonata voxel order differs from its inverse map')
+        return result.feat
+
+    def project(self, features):
+        with torch.autocast('cuda', dtype=torch.bfloat16):
+            return self.semantic(features).float()
+
+
+def partition(ids, xyz):
+    axis = int(np.ptp(xyz[ids], axis=0).argmax())
+    mid = len(ids) // 2
+    order = np.argpartition(xyz[ids, axis], mid)
+    return ids[order[:mid]], ids[order[mid:]]
+
+
+def point_input(data, ids):
+    return ptv3.prepare(*(data[k][ids] for k in ('coord', 'color', 'normal')),
+                        preset='sonata', device='cuda', grid_size=GRID)
+
+
+def cleanup():
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
+def is_cuda_oom(error):
+    return (isinstance(error, torch.cuda.OutOfMemoryError) or
+            isinstance(error, torch.AcceleratorError) and 'out of memory' in str(error).lower())
 
 
 def frozen_batches(model, data, thermal):
