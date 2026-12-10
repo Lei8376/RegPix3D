@@ -1,20 +1,18 @@
-"""Evaluate V7 on the official ScanNet validation split using JSON configuration."""
+"""Evaluate semantic distillation checkpoints on official ScanNet validation scenes."""
 import argparse
-from hashlib import sha256
+from hashlib import file_digest, sha256
 import json
 from pathlib import Path
 
 import numpy as np
 import torch
-from torch import nn
 from torch.nn.functional import normalize
 
 from point_transformer_v3 import PointTransformerV3
 from sonata_full_data import ThermalGuard, save_json, split_lists
 from train_sonata_v1_masks import counts, load_scene, metrics
 from train_sonata_v3_student_pilot import Student
-from train_v4_confidence_pilot import load_student_state
-from v7_inference import predict
+from semantic_inference import predict
 
 
 @torch.inference_mode()
@@ -26,10 +24,9 @@ def main():
     config = json.loads(args.config.read_text())
     root, output = (Path(config[k]).expanduser().resolve() for k in ('inputs', 'output'))
     checkpoint = Path(config['checkpoint']).expanduser().resolve()
-    weighting = config.get('propagation_weighting', 'confidence')
-    if weighting not in ('confidence', 'equal'):
-        raise ValueError('propagation_weighting must be confidence or equal')
-    head_path = Path(config['confidence_head']).expanduser().resolve() if weighting == 'confidence' else None
+    steps = config.get('propagation_steps', 4)
+    if steps not in (0, 4):
+        raise ValueError('Choose zero or four propagation steps')
     rgb = Path(config['rgb_readout']).expanduser().resolve()
     fusion = config.get('orientation_fusion', 'select')
     if fusion not in ('select', 'mean'):
@@ -42,9 +39,9 @@ def main():
     digest = sha256(adapter.read_bytes()).hexdigest()
     if digest != config['rgb_query_basis_sha256']:
         raise ValueError('RGB-D readout must use the same query bank as the 3D branch')
-    plan = dict(config=config, scenes=scenes, propagation_steps=4, propagation_weighting=weighting,
-                checkpoint_sha256=sha256(checkpoint.read_bytes()).hexdigest(),
-                confidence_head_sha256=sha256(head_path.read_bytes()).hexdigest() if head_path else None)
+    with checkpoint.open('rb') as stream:
+        checkpoint_hash = file_digest(stream, 'sha256').hexdigest()
+    plan = dict(config=config, scenes=scenes, propagation_steps=steps, checkpoint_sha256=checkpoint_hash)
     output.mkdir(parents=True, exist_ok=True)
     plan_path = output/'plan.json'
     if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
@@ -55,15 +52,11 @@ def main():
     backbone.precision = 'bf16'
     student = Student(backbone).cuda().eval().requires_grad_(False)
     state = torch.load(checkpoint, map_location='cpu', mmap=True, weights_only=True)
-    load_student_state(state, student)
+    student.load_state_dict(state['model'])
     torch.set_rng_state(state['rng'])
     torch.cuda.set_rng_state(state['cuda_rng'])
-    head = None
-    if head_path is not None:
-        saved = torch.load(head_path, map_location='cpu', weights_only=True)
-        head = nn.Sequential(nn.LayerNorm(saved['channels']), nn.Linear(saved['channels'],128), nn.GELU(),
-                             nn.Linear(128,1), nn.Sigmoid()).cuda().eval()
-        head.load_state_dict(saved['head'])
+    epoch = state['epoch']
+    del state
     with np.load(adapter, allow_pickle=False) as archive:
         query = normalize(torch.as_tensor(archive['query'], device='cuda', dtype=torch.float32),dim=1)
     banks = {'20':query[:20], '200':query[20:]}
@@ -82,7 +75,9 @@ def main():
             path = folder/f'{scene}.json'
             if not path.exists():
                 data = load_scene(root/'validation'/f'{scene}.npz',False)
-                predictions = predict(student,head,data,banks,thermal,official.index(scene),fusion)
+                if 'coord200' in data:
+                    raise ValueError(f'{scene}: paired RGB-D readout requires a shared vertex order')
+                predictions = predict(student, data, banks, thermal, official.index(scene), fusion, steps)
                 row = {}
                 with np.load(rgb/f'{scene}.npz',allow_pickle=False) as archive:
                     ids = archive['f3d_idx']
@@ -92,7 +87,10 @@ def main():
                     ids = torch.as_tensor(ids, device='cuda')
                     for n,(score,labels) in predictions.items():
                         image_labels = torch.as_tensor(archive['label'+n],device='cuda',dtype=torch.long)
-                        image_score = torch.as_tensor(archive['confidence'+n],device='cuda')
+                        score_key = 'cosine' + n
+                        if score_key not in archive.files:
+                            score_key = 'confidence' + n  # Historical RGB-D cache stored text cosine under this key.
+                        image_score = torch.as_tensor(archive[score_key], device='cuda')
                         if (image_labels.shape != ids.shape or image_score.shape != ids.shape
                                 or not torch.isfinite(image_score).all()
                                 or ((image_labels<0)|(image_labels>=int(n))).any()):
@@ -112,7 +110,7 @@ def main():
             print(f'{completed}/{len(scenes)} {scene}',flush=True)
         results = {n:{arm:{name:metrics(totals[n,arm],mask) for name,mask in masks[n].items()}
                       for arm in arms} for n in banks}
-        save_json(output/'results.json',dict(epoch=state['epoch'],scenes=completed,metrics=results))
+        save_json(output/'results.json',dict(epoch=epoch,scenes=completed,metrics=results))
         save_json(output/'status.json',dict(phase='completed',completed=completed,total=len(scenes)))
     except Exception as error:
         save_json(output/'status.json',dict(phase='failed',completed=completed,total=len(scenes),error=str(error)))

@@ -1,10 +1,9 @@
-"""V7 geometry-aware four-step propagation and RGB-D/3D inference."""
+"""Four-step equal-weight propagation and multi-orientation 3D inference."""
 from collections import deque
 
 import numpy as np
 from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
-from scipy.stats import rankdata
 import torch
 from torch.nn.functional import normalize
 
@@ -77,20 +76,15 @@ def wide_graph(data, selected=None):
         eligible &= (geom[:, 1:, 3] >= .7) & (geom[:, 1:, 4] <= .04 / RADIUS)
         yield block, rows, neighbors, eligible
 
-def sparse_average(neighbors, valid, columns, donor_weights=None):
+def sparse_average(neighbors, valid, columns):
     count=valid.sum(1)
     row_ptr=torch.cat((count.new_zeros(1),count.cumsum(0))).int()
     col=neighbors[valid].int()
-    if donor_weights is None:
-        values = count.clamp_min(1).reciprocal().repeat_interleave(count)
-    else:
-        weights = torch.where(valid, donor_weights[neighbors], 0.)
-        weights = weights / weights.sum(1, keepdim=True).clamp_min(1e-8)
-        values = weights[valid]
+    values = count.clamp_min(1).reciprocal().repeat_interleave(count)
     graph=torch.sparse_csr_tensor(row_ptr,col,values,size=(len(count),columns),device=valid.device)
     return graph,count
 
-def propagate(unit, geometry, point_weights=None):
+def propagate(unit, geometry):
     valid_edges=[]
     for p,near,passed in geometry:
         cosine=torch.bmm(unit[near],unit[p,:,None]).squeeze(2)
@@ -104,15 +98,14 @@ def propagate(unit, geometry, point_weights=None):
     compact=torch.zeros(len(unit),dtype=torch.long,device=unit.device)
     compact[donors]=torch.arange(len(donors),device=unit.device)
     compact_near=compact[near]
-    donor_weights = None if point_weights is None else point_weights[donors]
-    local_graph,local_count=sparse_average(compact_near[donors],valid[donors],len(donors),donor_weights)
+    local_graph,local_count=sparse_average(compact_near[donors],valid[donors],len(donors))
     local_anchor=torch.where(local_count[:,None]>=2,.2*unit[donors],unit[donors])
     # Only representative points can be read by later steps. Update just those
     # during the first three steps, then evaluate the same rule for all points.
     result=unit[donors]
     for _ in range(3):
         result=local_anchor+.8*torch.sparse.mm(local_graph,result)
-    graph,count=sparse_average(compact_near,valid,len(donors),donor_weights)
+    graph,count=sparse_average(compact_near,valid,len(donors))
     anchor=torch.where(count[:,None]>=2,.2*unit,unit)
     return normalize(anchor+.8*torch.sparse.mm(graph,result),dim=1)
 
@@ -127,17 +120,8 @@ def random_rotations(scene_index):
         yield individual[a] @ individual[b] @ individual[c]
 
 @torch.inference_mode()
-def predict(student, head, data, banks, thermal, scene_index, fusion='select'):
-    graph = [(p, j, valid) for _, p, j, valid in wide_graph(data)]
-    point_weights = None
-    if head is not None:
-        latent, inverse = extract(student, data, thermal)
-        confidence = torch.cat([head(part.cuda()).flatten().cpu() for part in latent.split(8192)]).numpy()[inverse]
-        if not np.isfinite(confidence).all():
-            raise ValueError('Nonfinite point confidence')
-        rank = torch.as_tensor((rankdata(confidence)-.5)/len(confidence), device='cuda', dtype=torch.float32)
-        point_weights = .25 + .75 * rank
-        del latent
+def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4):
+    graph = [(p, j, valid) for _, p, j, valid in wide_graph(data)] if steps else None
     best = {}
     total = None
     for rotation in random_rotations(scene_index):
@@ -145,7 +129,9 @@ def predict(student, head, data, banks, thermal, scene_index, fusion='select'):
         view = {**data, 'coord': data['coord'] @ matrix, 'normal': data['normal'] @ matrix}
         latent, inverse = extract(student, view, thermal)
         features = normalize(torch.cat([student.project(part.cuda()) for part in latent.split(8192)]),dim=1)
-        vectors = propagate(features[torch.from_numpy(inverse).cuda()], graph, point_weights)
+        vectors = features[torch.from_numpy(inverse).cuda()]
+        if graph is not None:
+            vectors = propagate(vectors, graph)
         del latent, features
         if fusion == 'mean':
             total = vectors if total is None else total.add_(vectors)
