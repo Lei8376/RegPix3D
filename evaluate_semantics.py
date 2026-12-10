@@ -10,7 +10,7 @@ from torch.nn.functional import normalize
 
 from point_transformer_v3 import PointTransformerV3
 from inference_io import ThermalGuard, counts, load_validation_scene, metrics, save_json, validation_scenes
-from semantic_inference import Student, predict
+from semantic_inference import Student, predict, vote_between_branches, wide_graph
 
 
 @torch.inference_mode()
@@ -25,6 +25,9 @@ def main():
     steps = config.get('propagation_steps', 4)
     if steps not in (0, 4):
         raise ValueError('Choose zero or four propagation steps')
+    branch_vote = config.get('branch_vote', False)
+    if not isinstance(branch_vote, bool):
+        raise ValueError('branch_vote must be true or false')
     rgb = Path(config['rgb_readout']).expanduser().resolve()
     fusion = config.get('orientation_fusion', 'select')
     if fusion not in ('select', 'mean'):
@@ -73,7 +76,8 @@ def main():
             path = folder/f'{scene}.json'
             if not path.exists():
                 data = load_validation_scene(root/'validation'/f'{scene}.npz')
-                predictions = predict(student, data, banks, thermal, official.index(scene), fusion, steps)
+                graph = [(p, j, valid) for _, p, j, valid in wide_graph(data)] if branch_vote else None
+                predictions = predict(student, data, banks, thermal, official.index(scene), fusion, steps, graph=graph)
                 row = {}
                 with np.load(rgb/f'{scene}.npz',allow_pickle=False) as archive:
                     ids = archive['f3d_idx']
@@ -94,11 +98,13 @@ def main():
                         fused = labels.clone()
                         take = image_score > score[ids]
                         fused[ids[take]] = image_labels[take]
+                        if branch_vote:
+                            fused = vote_between_branches(fused, labels, ids, image_labels, graph, int(n))
                         variants = {'3d':labels,'rgbd3d':fused}
                         row[n] = {arm:counts(pred.cpu().numpy(),data['truth'+n],int(n)).tolist()
                                   for arm,pred in variants.items()}
                 save_json(path,row)
-                del predictions
+                del predictions, graph
             for n, readouts in json.loads(path.read_text()).items():
                 for arm,table in readouts.items():
                     totals[n,arm] += np.array(table)

@@ -4,7 +4,8 @@
   "checkpoint": "weights/v-no-confience/epoch-0230.pth",
   "rgb_readout": "data/rgb-readout",
   "rgb_query_basis_sha256": "REPLACE_WITH_SHA256_OF_JOINT_PROJECTION_NPZ",
-  "output": "runs/equal-four-step-select5-rgb",
+  "output": "runs/equal-four-step-select5-branch-vote",
   "orientation_fusion": "select",
-  "propagation_steps": 4
+  "propagation_steps": 4,
+  "branch_vote": true
 }

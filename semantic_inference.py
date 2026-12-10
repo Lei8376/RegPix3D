@@ -161,8 +161,9 @@ def random_rotations(scene_index):
         yield individual[a] @ individual[b] @ individual[c]
 
 @torch.inference_mode()
-def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4):
-    graph = [(p, j, valid) for _, p, j, valid in wide_graph(data)] if steps else None
+def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4, *, graph=None):
+    if steps and graph is None:
+        graph = [(p, j, valid) for _, p, j, valid in wide_graph(data)]
     best = {}
     total = None
     for rotation in random_rotations(scene_index):
@@ -171,7 +172,7 @@ def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4
         latent, inverse = extract(student, view, thermal)
         features = normalize(torch.cat([student.project(part.cuda()) for part in latent.split(8192)]),dim=1)
         vectors = features[torch.from_numpy(inverse).cuda()]
-        if graph is not None:
+        if steps:
             vectors = propagate(vectors, graph)
         del latent, features
         if fusion == 'mean':
@@ -191,4 +192,24 @@ def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4
             pairs = [(normalize(part,dim=1) @ bank.T).max(1) for part in total.split(16384)]
             best[name] = tuple(torch.cat(parts) for parts in zip(*pairs))
     return best
+
+
+def vote_between_branches(fused, point_labels, image_ids, image_labels, graph, classes):
+    """Use neighbors to choose between the existing 3D and RGB-D candidates."""
+    winners = []
+    for centers, neighbors, valid in graph:
+        votes = fused.new_zeros((len(centers), classes), dtype=torch.float32)
+        votes.scatter_add_(1, fused[neighbors], valid.float())
+        support, candidate = votes.max(1)
+        consensus = (valid.sum(1) >= 3) & (support >= (2 / 3) * votes.sum(1))
+        winners.append(torch.where(consensus, candidate, fused[centers]))
+
+    candidate = torch.cat(winners)[image_ids]
+    point_candidate = point_labels[image_ids]
+    allowed = (point_candidate != image_labels) & (
+        (candidate == point_candidate) | (candidate == image_labels)
+    )
+    output = fused.clone()
+    output[image_ids[allowed]] = candidate[allowed]
+    return output
 

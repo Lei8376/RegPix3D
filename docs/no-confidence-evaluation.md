@@ -11,4 +11,15 @@ Both columns use five-orientation mean features and zero feature propagation.
 | Common | 6.785 / 13.703 | 14.792 / 24.230 |
 | Tail | 0.391 / 1.201 | 9.333 / 13.139 |
 
-The four-step, five-orientation selection configuration has its own evaluation output. The table records the original V6 inference protocol.
+The selected configuration uses four equal-weight 3D propagation steps and
+five-orientation pointwise selection, followed by RGB-D/3D selection with
+one branch-restricted neighborhood vote. The following results use the same
+V6 Epoch 230 checkpoint and the full 312-scene validation split.
+
+| Group | RGB-D / 3D selection with branch vote mIoU / mAcc |
+|---|---:|
+| ScanNet20 | 60.178 / 71.401 |
+| ScanNet200 | 20.382 / 28.761 |
+| Head | 37.138 / 50.887 |
+| Common | 14.029 / 22.084 |
+| Tail | 8.434 / 11.066 |
