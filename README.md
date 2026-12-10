@@ -91,19 +91,24 @@ contains sorted `f3d_idx`, `label20`, `confidence20`, `label200`, and
 `confidence200` arrays for each scene. The confidence arrays in this cache are
 maximum text cosine scores used for branch selection.
 
-The default `orientation_fusion: select` processes five deterministic random
-orientations. Each orientation uses four steps of geometry- and semantic-gated
-feature propagation. Each point retains the highest text cosine and its class
-across orientations. Its RGB-D prediction replaces the 3D prediction when its
-maximum text cosine is higher. The learned point-confidence head then supplies
-the donor weights for the final neighborhood vote. The confidence head consumes
-the student's latent point features and uses LayerNorm, Linear(128), GELU,
-Linear(1), and Sigmoid.
+The default configuration processes five deterministic random orientations.
+For each orientation, a geometry and semantic graph defines which neighbors
+can contribute to four feature propagation steps. The confidence head predicts
+a point reliability on the original cloud. Each step uses the donor point's
+scene confidence percentile (r_j), with weight `0.25 + 0.75 * r_j` normalized
+over eligible neighbors. Each step mixes 20% of the original feature with 80%
+of the previous step's weighted neighbor average. Points with fewer than two
+eligible neighbors retain their original features.
 
-The optional `orientation_fusion: mean` reproduces the historical five-orientation
-feature-average protocol. Existing published local measurements in
-[the inference record](docs/v7-inference-val.md) specify their fusion mode.
-The select-mode RGB-D configuration is a separately selectable protocol.
+Each point retains the highest text cosine and its class across the five
+orientations. The output uses the RGB-D prediction where its maximum text
+cosine exceeds the 3D score. The confidence head uses LayerNorm, Linear(128),
+GELU, Linear(1), and Sigmoid on the student's latent point features.
+
+Set `propagation_weighting` to `equal` for the four-step ablation.
+Set `orientation_fusion` to `mean` to average unit features across orientations.
+[Historical evaluation protocols](docs/v7-inference-val.md) document the
+settings used for previous results.
 
 Evaluation accumulates class counts over the selected official validation scenes,
 excludes GT ignore points, and reports ScanNet20/200 mIoU and mAcc, including

@@ -4,6 +4,7 @@
   "confidence_head": "weights/v7/confidence-head.pth",
   "rgb_readout": "data/rgb-readout",
   "rgb_query_basis_sha256": "REPLACE_WITH_SHA256_OF_JOINT_PROJECTION_NPZ",
-  "output": "runs/v7-e230-five-select-rgb",
-  "orientation_fusion": "select"
+  "output": "runs/v7-e230-confidence-four-steps",
+  "orientation_fusion": "select",
+  "propagation_weighting": "confidence"
 }

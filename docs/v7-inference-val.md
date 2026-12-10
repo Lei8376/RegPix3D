@@ -42,10 +42,11 @@ flock /data/datasets/sonata-v6/student-pretrained-source-equal/training.lock \
 - [纯 3D 五朝向最高分全量结果](/data/datasets/sonata-v6/student-pretrained-reliability-consistency/four-step-rotation-val312/results.json)
 - [单朝向和五朝向最高分＋RGB-D 对照](/data/datasets/sonata-v6/student-pretrained-reliability-consistency/four-step-rgb-val312/results.json)
 
-## 独立发布入口
+## v7 发布配置
 
-新增 `evaluate_v7.py`、`v7_inference.py`、`configs/evaluate_v7.json` 和
-`scripts/evaluate.sh`。默认 `orientation_fusion=select` 为五朝向逐点最高分选择，
-四步特征传播后进行文本查询，再做 RGB-D/3D 二选一，最后执行预测置信度加权邻域投票。
-设置为 `mean` 可使用历史五朝向特征平均流程。上表历史数值分别对应其注明的模式，
-新增 select + RGB-D 模式的全量指标需由该配置实际评估产生。
+运行 `scripts/evaluate.sh --config configs/evaluate_v7.json`。默认配置使用
+`propagation_weighting=confidence` 和 `orientation_fusion=select`。
+置信度头对原始点云预测一次，按场景内百分位将供体权重设为 `0.25 + 0.75 * r`。
+每个朝向的四步传播都按该权重聚合合格邻点。随后逐点选择文本得分最高的 3D 朝向，
+再与 RGB-D 分支比较文本得分并输出逐点类别。设置 `propagation_weighting=equal`
+可进行等权对照。上表记录较早的等权传播实验。
