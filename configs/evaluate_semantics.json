@@ -1,11 +1,12 @@
 {
   "validation_list": "data/datasets/scannet/scannet_3d/scannetv2_val.txt",
   "inputs": "data/datasets/regpix3d-inputs",
-  "checkpoint": "weights/v-no-confience/epoch-0230.pth",
+  "checkpoint": "weights/v-use-confidence/epoch-0230.pth",
+  "confidence_head": "weights/v-use-confidence/confidence-head.pth",
   "rgb_readout": "data/rgb-readout",
   "rgb_query_basis_sha256": "REPLACE_WITH_SHA256_OF_JOINT_PROJECTION_NPZ",
-  "output": "runs/equal-four-step-select5-branch-vote",
+  "output": "runs/confidence-four-step-select5",
   "orientation_fusion": "select",
   "propagation_steps": 4,
-  "branch_vote": true
+  "branch_vote": false
 }

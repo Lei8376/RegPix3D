@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from torch import nn
 from torch.nn.functional import normalize
 
 from point_transformer_v3 import PointTransformerV3
@@ -22,6 +23,7 @@ def main():
     config = json.loads(args.config.read_text())
     root, output = (Path(config[k]).expanduser().resolve() for k in ('inputs', 'output'))
     checkpoint = Path(config['checkpoint']).expanduser().resolve()
+    head_path = Path(config['confidence_head']).expanduser().resolve()
     steps = config.get('propagation_steps', 4)
     if steps not in (0, 4):
         raise ValueError('Choose zero or four propagation steps')
@@ -42,7 +44,8 @@ def main():
         raise ValueError('RGB-D readout must use the same query bank as the 3D branch')
     with checkpoint.open('rb') as stream:
         checkpoint_hash = file_digest(stream, 'sha256').hexdigest()
-    plan = dict(config=config, scenes=scenes, propagation_steps=steps, checkpoint_sha256=checkpoint_hash)
+    plan = dict(config=config, scenes=scenes, propagation_steps=steps, checkpoint_sha256=checkpoint_hash,
+                confidence_head_sha256=sha256(head_path.read_bytes()).hexdigest())
     output.mkdir(parents=True, exist_ok=True)
     plan_path = output/'plan.json'
     if plan_path.exists() and json.loads(plan_path.read_text()) != plan:
@@ -58,6 +61,11 @@ def main():
     torch.cuda.set_rng_state(state['cuda_rng'])
     epoch = state['epoch']
     del state
+    saved_head = torch.load(head_path, map_location='cpu', weights_only=True)
+    channels = saved_head['channels']
+    head = nn.Sequential(nn.LayerNorm(channels), nn.Linear(channels, 128), nn.GELU(),
+                         nn.Linear(128, 1), nn.Sigmoid()).cuda().eval()
+    head.load_state_dict(saved_head['head'])
     with np.load(adapter, allow_pickle=False) as archive:
         query = normalize(torch.as_tensor(archive['query'], device='cuda', dtype=torch.float32),dim=1)
     banks = {'20':query[:20], '200':query[20:]}
@@ -77,7 +85,8 @@ def main():
             if not path.exists():
                 data = load_validation_scene(root/'validation'/f'{scene}.npz')
                 graph = [(p, j, valid) for _, p, j, valid in wide_graph(data)] if branch_vote else None
-                predictions = predict(student, data, banks, thermal, official.index(scene), fusion, steps, graph=graph)
+                predictions = predict(student, data, banks, thermal, official.index(scene), fusion, steps,
+                                      graph=graph, confidence_head=head)
                 row = {}
                 with np.load(rgb/f'{scene}.npz',allow_pickle=False) as archive:
                     ids = archive['f3d_idx']

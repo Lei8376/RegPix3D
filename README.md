@@ -1,7 +1,6 @@
-# RegPix3D inference without confidence weighting
+# RegPix3D · v-use-confidence
 
-`v-no-confience` evaluates an existing Sonata semantic checkpoint with the
-prepared ScanNet validation inputs and a cached RGB-D branch.
+`v-use-confidence` evaluates a saved Sonata student and a separate point confidence head with prepared ScanNet inputs and a cached RGB-D branch.
 
 Use a CUDA PyTorch build compatible with the machine and install the remaining
 packages into the evaluation environment.
@@ -19,25 +18,13 @@ Set the paths in the [example configuration](configs/evaluate_semantics.json).
 | Validation list | The official ScanNet `scannetv2_val.txt` |
 | Prepared input root | `validation/<scene>.npz` with `coord`, `color`, `normal`, `truth20`, and `truth200` in common vertex order |
 | Text queries | `inputs/joint-projection.npz` with the common `query` bank and `inputs/eval-text-banks.npz` with ScanNet200 `head`, `common`, and `tail` masks |
-| Checkpoint | The complete saved V6 student, including its Sonata backbone and semantic projector |
+| Checkpoint | The complete epoch-230 student for this branch, including its Sonata backbone and semantic projector |
+| Confidence head | The matching epoch-230 point confidence head |
 | RGB-D readout | Per-scene `f3d_idx`, `label20`, `cosine20`, `label200`, and `cosine200` arrays. Legacy caches store the cosine arrays as `confidence20` and `confidence200`. |
 | Query digest | The SHA-256 of the exact `joint-projection.npz` used for the cached RGB-D readout |
 
-The V6 weights were trained with pointwise cosine distillation. Inference
-applies four steps of equal-weight feature propagation for each of five 3D
-orientations. Each point retains the highest text cosine across orientations
-and initially selects the higher scoring branch where RGB-D observations exist.
+The student was trained with confidence-guided cosine distillation and same-point RGB consistency. At inference, the head predicts reliability from the unrotated point cloud. Each of the four steps inside the 3D branch weights its eligible neighbors by `0.25 + 0.75 * scene percentile`. The evaluator takes the highest text cosine across five orientations, then chooses between 3D and RGB-D per point.
 
-With `branch_vote: true`, the neighbors vote once using these initial labels.
-A label needs at least two thirds of the vote and three eligible neighbors.
-The vote can switch between a point's existing RGB-D and 3D candidates where
-both are available and disagree. At other points the initial label is retained.
-The evaluator reports pure 3D and RGB-D/3D results.
-It excludes GT ignore and reports mIoU and mAcc for ScanNet20 and ScanNet200,
-including Head, Common, and Tail.
+The default outputs that selection directly. Enable `branch_vote` to apply the same branch-restricted equal-weight vote as the main branch. This vote accepts only one of the two candidates available at the center point.
 
-The [historical V6 Epoch 230 scores](docs/no-confidence-evaluation.md) correspond
-to feature averaging across five orientations with zero propagation. Set
-`orientation_fusion` to `mean`, `propagation_steps` to `0`, and `branch_vote`
-to `false` for that protocol. The evaluation record also includes the
-four-step branch-voting results from the same checkpoint.
+On the official 312-scene validation split, the default epoch-230 configuration measured **59.369 / 71.147** on ScanNet20 and **20.500 / 29.269** on ScanNet200 (mIoU / mAcc).
