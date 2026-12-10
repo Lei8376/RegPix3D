@@ -3,6 +3,7 @@
 from project_paths import ASSET_ROOT, LEGACY_OUTPUT, SCANNET_ROOT
 
 import json
+import os
 
 import shutil
 
@@ -46,6 +47,26 @@ def save_npz(path, compressed=False, **arrays):
         writer = np.savez_compressed if compressed else np.savez
         writer(f, **arrays)
     temporary.replace(path)
+
+
+def persist_field(path, field):
+    temp = path.with_suffix('.partial')
+    with temp.open('wb') as stream:
+        np.lib.format.write_array_header_1_0(stream,{'descr':np.dtype(np.float32).str,
+                                                    'fortran_order':False,'shape':tuple(field.shape)})
+        data_start=stream.tell()
+        for start in range(0,len(field),32768):
+            part = slice(start,start+32768)
+            stream.write(memoryview(field[part].contiguous().cpu().numpy()))
+        stream.flush()
+        os.fsync(stream.fileno())
+    if temp.stat().st_size != data_start+field.numel()*field.element_size():
+        raise OSError(f'Truncated feature file {temp}')
+    temp.replace(path)
+    stored=np.load(path,mmap_mode='r',allow_pickle=False)
+    spots=np.unique([0,len(field)//2,len(field)-1])
+    np.testing.assert_array_equal(stored[spots],field[spots].cpu().numpy())
+
 
 def save_json(path, value):
     path.parent.mkdir(parents=True, exist_ok=True)

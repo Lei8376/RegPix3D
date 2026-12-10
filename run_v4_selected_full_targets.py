@@ -22,7 +22,7 @@ from export_dense import load_frozen_model
 from export_odise_cached_maskclip import visual_encoder
 from prepare_v4_evidence_stream import capture
 from run_v4_full_targets import DEFAULT_ROOT, DEFAULT_V3, VOCABS, check_target, json_file, scene_metrics
-from sonata_full_data import DATASET, ROOT, ThermalGuard, save_json, save_npz, split_lists
+from sonata_full_data import DATASET, ROOT, ThermalGuard, persist_field, save_json, save_npz, split_lists
 from sonata_teacher_readout import label_maps, metrics
 
 
@@ -177,25 +177,6 @@ def activate_selected_index(out):
     pending.unlink(missing_ok=True)
     pending.symlink_to(selected,target_is_directory=True)
     pending.replace(active)
-
-
-def persist_field(path, field):
-    temp = path.with_suffix('.partial')
-    with temp.open('wb') as stream:
-        np.lib.format.write_array_header_1_0(stream,{'descr':np.dtype(np.float32).str,
-                                                    'fortran_order':False,'shape':tuple(field.shape)})
-        data_start=stream.tell()
-        for start in range(0,len(field),32768):
-            part = slice(start,start+32768)
-            stream.write(memoryview(field[part].contiguous().cpu().numpy()))
-        stream.flush()
-        os.fsync(stream.fileno())
-    if temp.stat().st_size != data_start+field.numel()*field.element_size():
-        raise OSError(f'Truncated feature file {temp}')
-    temp.replace(path)
-    stored=np.load(path,mmap_mode='r',allow_pickle=False)
-    spots=np.unique([0,len(field)//2,len(field)-1])
-    np.testing.assert_array_equal(stored[spots],field[spots].cpu().numpy())
 
 
 def generate_scene(scene, entry, v3, work, model, encoder, joint, thermal, batch):

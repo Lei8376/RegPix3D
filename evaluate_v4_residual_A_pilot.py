@@ -10,19 +10,16 @@ import torch
 from torch.nn.functional import normalize
 
 from evaluate_f3d_semantic_visibility import JointCalibration
-from evaluate_v4_A_direct_weight_sweep import INTERSECTION_POOL
-from evaluate_v4_A_pool_and_overlap import CHUNK, overlap_vectors, prototype_inputs, report_metrics
-from evaluate_v4_A_prototype_pooling import point_sources
-from evaluate_v4_all_view_anchors import SceneAnchors, region_arrays
-from evaluate_v4_odise_point_and_surface import local_surface_graph, point_variants
-from evaluate_v4_outside_A_semantics import apply_gray_completion, with_neighbors
-from evaluate_v4_point_or_b import LOCAL_FILL_SHARE, choose_consensus, local_uncovered, prepare_point_context
+from evaluate_v4_A_pool_and_overlap import report_metrics
+from evaluate_v4_odise_point_and_surface import local_surface_graph
+from evaluate_v4_outside_A_semantics import with_neighbors
+from evaluate_v4_point_or_b import LOCAL_FILL_SHARE, local_uncovered
 from evaluate_v4_selected_holdout import score_labels
-from evaluate_v4_threshold_sweep import load_scene, native_truth
+from evaluate_v4_threshold_sweep import native_truth
 from evaluate_v4_view_semantics import V3, VOCABS, readout
-from sonata_full_data import save_json, save_npz
+from sonata_full_data import save_json
 from sonata_teacher_readout import label_maps, train_ground_truth
-from v4_overlap_confidence import overlap_confidence
+from v7_target_pipeline import load_selected_semantics
 
 
 MIN_SHARED = 20
@@ -105,99 +102,6 @@ def region_purity(regions, instance, point_masks):
             scored += int((known>=0).sum())
             correct += int((known==tally.argmax()).sum())
     return scored, correct
-
-
-def load_selected_semantics(scene, cache, joint, *, return_evidence=False, chunk=CHUNK,
-                            geometry_root=V3, compact=False, audit_path=None,
-                            full_projection_match=False, keep_point_values=False, source_probe=None,
-                            scheduled=None, region_gain=None, completion_probe=None, comparison_pools=(),
-                            confidence_only=False):
-    if scheduled is not None and (audit_path is not None or full_projection_match):
-        raise ValueError('Precomputed regions cannot be scheduled a second time')
-    if scheduled is None:
-        evidence, meta, xyz, frames, _, seen = load_scene(
-            cache/'evidence', scene, dict(anchor_seed=374, anchors=1))
-        idx = SceneAnchors(evidence, xyz, frames, indexed=True, indexed_proposals=True,
-                           bank_device='cpu', prefetch_io=True,
-                           bank_file=cache/'camera-banks.f16' if compact else None)
-        trace = [] if audit_path is not None else None
-        regions, _ = idx.schedule(first_only=False, trace=trace, full_projection_match=full_projection_match)
-    else:
-        idx, meta, seen, regions = scheduled
-        evidence, xyz, frames = cache/'evidence'/scene, idx.xyz, idx.frames
-    core = np.concatenate([np.isin(r.points, r.core) for r in regions])
-    prepared = (meta, frames, region_arrays(regions, idx, False, seen), idx.point_masks)
-    if audit_path is not None:
-        arrays = prepared[2].copy()
-        arrays['residual'] = np.asarray([r.residual for r in regions], bool)
-        arrays['query_camera'] = idx.cameras
-        arrays['anchor_entry'] = np.asarray([r.anchor for r in regions], np.int32)
-        for name, rows in (('seed', [s for s, _ in trace]), ('strong', [m for _, m in trace]),
-                           ('query_points', idx.point_masks)):
-            arrays[name] = np.concatenate(rows).astype(np.int32) if rows else np.empty(0, np.int32)
-            arrays[name+'_offsets'] = np.r_[0, np.cumsum([len(row) for row in rows])]
-        save_npz(audit_path, True, **arrays)
-        del arrays, trace
-    banks = idx.banks
-    ctx = prepare_point_context(scene, cache, evidence, joint, prepared=prepared,
-                                geometry=(xyz, idx.graph), pixel_stats=banks[2:])
-    pool_banks = (banks[0], banks[1], banks[3])
-    if compact:
-        if scheduled is None:
-            del idx.banks
-        pool_banks = None  # This recipe only uses the aggregated point bank.
-        del banks, prepared, regions
-    if not confidence_only:
-        _, field, archive, _, _ = point_variants(ctx, joint, chunk, keep_base=False, fill_grey=False)
-        if keep_point_values:
-            archive['A_point_ids'] = np.flatnonzero(ctx['all_a'])
-            archive['A_point_field'] = field[archive['A_point_ids']].cpu()
-    source = point_sources(ctx, joint)
-    if source_probe is not None:
-        archive['source_probe'] = source_probe(ctx, source)
-    if compact:
-        del ctx['mapped']
-    pools, pool_native, *_ = prototype_inputs(
-        ctx, pool_banks, source, None, chunk, joint, {INTERSECTION_POOL, *comparison_pools}, core,
-        region_gain=region_gain)
-    proto = pools[INTERSECTION_POOL]
-    units = normalize(proto, dim=1)
-    choice = choose_consensus(ctx['ids'], ctx['verts'], units if compact else units[ctx['aa']],
-                              ctx['camera_seen'], ctx['kind'], ctx['agreement'], None,
-                              feature_rows=ctx['aa'] if compact else None, batch=chunk)
-    count = np.bincount(ctx['ids'], minlength=len(xyz))
-    confidence = overlap_confidence(count, ctx['verts'], choice)
-    if confidence_only:
-        context = {key: ctx[key] for key in ('visible', 'frames', 'ids', 'aa', 'a_count')}
-        return xyz, meta, context, confidence
-    rows = np.flatnonzero(count[ctx['ids']] == 1)
-    for start in range(0, len(rows), chunk):
-        part = rows[start:start+chunk]
-        field[ctx['ids'][part]] = proto[ctx['aa'][part]]
-    overlap, vectors = overlap_vectors(ctx, proto, choice, source[2], count>1, False, chunk)
-    field[overlap] = vectors
-    direct = source[2] if completion_probe is not None else None
-    if compact:
-        source = None
-        del vectors
-        del ctx['pixel'], ctx['native'], ctx['source']
-    geometry = 'geometry/train' if meta['split'] == 'train' else 'validation'
-    with np.load(geometry_root/geometry/f'{scene}.npz', allow_pickle=False) as geom:
-        normals = geom['normal']
-        edges = geom['edges'] if 'edges' in geom.files else None
-    if edges is None:
-        graph = idx.graph.tocoo()
-        keep = graph.row<graph.col
-        edges = np.stack((graph.row[keep], graph.col[keep]), axis=1)
-    _, owner, reliable = apply_gray_completion(ctx, normals, field, archive)
-    if completion_probe is not None:
-        parts = (ctx, field, direct, proto, count, choice, normals, edges, archive)
-        if comparison_pools:
-            parts += (pools, pool_native)
-        archive['completion_probe'] = completion_probe(*parts)
-    archive['pooled_A_confidence'] = confidence
-    selected = idx, meta, ctx, field, proto, owner, reliable, normals, edges, source
-    return (*selected, archive, choice) if return_evidence else selected
 
 
 def run(scene, cache, joint, maps, min_points):

@@ -13,13 +13,12 @@ import torch
 from project_paths import V3_ROOT, V4_POOLED_ROOT, V5_ROOT, V5_STORAGE, V5_SCRATCH
 
 from evaluate_f3d_semantic_visibility import JointCalibration
-from evaluate_v4_residual_A_pilot import load_selected_semantics
 from export_dense import load_frozen_model
 from export_odise_cached_maskclip import visual_encoder
-from pilot_v4_view_weight import halves, view_reliability
 from prepare_v4_evidence_stream import capture, train_mesh_candidates
 from prepare_v4_confidence_targets import write_array
 from sonata_full_data import ThermalGuard, save_json, split_lists
+from v7_target_pipeline import CONFIDENCE_ADJUSTMENT, halves, load_selected_semantics, view_reliability
 
 V4, V3, OUT, STORE = V4_POOLED_ROOT, V3_ROOT, V5_ROOT, V5_STORAGE
 RECIPE = 'v5-pooled-view-confidence-020'
@@ -100,7 +99,7 @@ def calculate(scene, work, source, joint, chunk, *, fast=True, host_accumulator=
                    chunk=min(chunk, 1024), accumulator_device=accumulator)
         use, residual = view_reliability(h, ctx, meta)
     base = meta['confidence']
-    confidence = np.clip(base + .20 * residual, 0, 1)
+    confidence = np.clip(base + CONFIDENCE_ADJUSTMENT * residual, 0, 1)
     np.testing.assert_array_equal(confidence[~use], base[~use])
     if not np.isfinite(confidence).all():
         raise ValueError(f'{scene}: nonfinite confidence')
@@ -148,7 +147,7 @@ def run():
     if targets.resolve() != STORE/'targets':
         raise ValueError('Unexpected V5 target destination')
     plan = dict(recipe=RECIPE, split='official ScanNet train', scenes=scenes,
-                calibration_sha256=digest, v4=str(V4), adjustment=.20, frame_batch=v4_plan['frame_batch'])
+                calibration_sha256=digest, v4=str(V4), adjustment=CONFIDENCE_ADJUSTMENT, frame_batch=v4_plan['frame_batch'])
     if (OUT/'plan.json').exists() and json.loads((OUT/'plan.json').read_text()) != plan:
         raise ValueError('Existing V5 plan differs')
     save_json(OUT/'plan.json', plan)

@@ -37,7 +37,12 @@ scripts/teacher.sh sonata_eval_banks.py --out "$INPUTS/inputs/eval-text-banks.np
 scripts/teacher.sh prepare_inputs.py calibration --out "$INPUTS"
 ```
 
-## Generate V5 targets
+## V7 training targets
+
+The two export commands below share [the V7 target pipeline](v7_target_pipeline.py). It builds cross-view regions, refines membership with LSeg, pools aligned teacher features, resolves overlapping regions, and fills points outside regions. The confidence pass holds the regions fixed and measures semantic agreement between disjoint camera groups. The V7 student uses the resulting point features and confidence arrays.
+
+The production recipe includes weak-core and single-view fallback regions when strong matching fails. These fallback regions support pointwise semantic coverage, including for points outside the strong cores.
+
 
 A completed pooled V4 export can be reused by setting `REGPIX3D_V4_POOL_ROOT`. To generate that export, run the first command below. Allocate approximately 500 GiB for the original FP32 features. Optional `--storage` paths place features on additional filesystems.
 
@@ -70,3 +75,39 @@ The V5 defaults use AdamW, peak learning rates of `2e-5` for the backbone and `3
 ## Upstream projects
 
 [LSeg](https://github.com/isl-org/lang-seg) supplies pixel features, [ODISE](https://github.com/NVlabs/ODISE) supplies region evidence, [Sonata](https://github.com/facebookresearch/sonata) supplies the 3D backbone, and [OpenScene](https://github.com/pengsongyou/openscene) supplies the registered ScanNet data layout. Some shared pipeline helpers retain filenames from the earlier [ViewWeave3D implementation](https://github.com/Lei8376/Sonata_OLseg). Follow the upstream terms for code, weights, and data.
+
+## V7 inference
+
+Run the independent validation entry point with an explicit configuration.
+
+```bash
+scripts/evaluate.sh --config configs/evaluate_v7.json
+```
+
+Set the checkpoint, confidence-head, prepared validation inputs, RGB-D readout cache,
+and output paths in the JSON file. Set `rgb_query_basis_sha256` to the SHA-256 of
+`inputs/joint-projection.npz` used to generate the RGB-D readout. The readout cache
+contains sorted `f3d_idx`, `label20`, `confidence20`, `label200`, and
+`confidence200` arrays for each scene. The confidence arrays in this cache are
+maximum text cosine scores used for branch selection.
+
+The default `orientation_fusion: select` processes five deterministic random
+orientations. Each orientation uses four steps of geometry- and semantic-gated
+feature propagation. Each point retains the highest text cosine and its class
+across orientations. Its RGB-D prediction replaces the 3D prediction when its
+maximum text cosine is higher. The learned point-confidence head then supplies
+the donor weights for the final neighborhood vote. The confidence head consumes
+the student's latent point features and uses LayerNorm, Linear(128), GELU,
+Linear(1), and Sigmoid.
+
+The optional `orientation_fusion: mean` reproduces the historical five-orientation
+feature-average protocol. Existing published local measurements in
+[the inference record](docs/v7-inference-val.md) specify their fusion mode.
+The select-mode RGB-D configuration is a separately selectable protocol.
+
+Evaluation accumulates class counts over the selected official validation scenes,
+excludes GT ignore points, and reports ScanNet20/200 mIoU and mAcc, including
+ScanNet200 head/common/tail. Classes without GT support are excluded from the
+mean, matching the existing project evaluator. Completed per-scene counts allow
+resuming the same evaluation. Use `--scenes scene0030_00` for a smoke run with a
+separate output directory.

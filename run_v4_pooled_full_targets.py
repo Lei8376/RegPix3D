@@ -20,7 +20,7 @@ from evaluate_f3d_semantic_visibility import JointCalibration
 from export_dense import load_frozen_model
 from export_odise_cached_maskclip import visual_encoder
 from prepare_v4_evidence_stream import capture, train_mesh_candidates
-from prepare_v4_pooled_student_pilot import RECIPE, export_scene
+from v7_target_pipeline import POOLED_RECIPE as RECIPE, export_scene
 from run_v4_full_targets import DEFAULT_V3, check_target, json_file, publish, score, vertex_count
 from sonata_full_data import DATASET, ROOT, ThermalGuard, save_json, split_lists
 
