@@ -1,5 +1,7 @@
 # RegPix3D
 
+**Core pooling comparison** · [Run original and revised expansion and pooling](docs/core-pooling.md) · [Python entry point](compare_core_pooling.py)
+
 **Open-Vocabulary 3D Semantic Segmentation via Region- and Pixel-Guided Cross-View Mask Fusion**
 
 RegPix3D uses multi-granular visual semantics to build 3D masks from registered RGB-D views. ODISE region evidence helps associate candidate masks across views. Local LSeg pixel evidence resolves disputed point membership. The resulting 3D regions provide evidence for one semantic vector and confidence per mesh vertex. A Sonata student learns from these targets and predicts point features from the 3D point cloud at inference.
