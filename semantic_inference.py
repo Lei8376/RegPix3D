@@ -160,6 +160,24 @@ def random_rotations(scene_index):
         a, b, c = rng.permutation(3)
         yield individual[a] @ individual[b] @ individual[c]
 
+
+def point_features(student, data, thermal):
+    latent, inverse = extract(student, data, thermal)
+    vectors = normalize(torch.cat([student.project(part.cuda()) for part in latent.split(8192)]), dim=1)
+    return vectors[torch.from_numpy(inverse).cuda()]
+
+
+def cosine_top1(vectors, bank):
+    pairs = [(part @ bank.T).max(1) for part in vectors.split(16384)]
+    return tuple(torch.cat(parts) for parts in zip(*pairs))
+
+
+@torch.inference_mode()
+def predict_single(student, data, banks, thermal):
+    vectors = point_features(student, data, thermal)
+    return {name: cosine_top1(vectors, bank) for name, bank in banks.items()}
+
+
 @torch.inference_mode()
 def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4, *, graph=None):
     if steps and graph is None:
@@ -169,18 +187,14 @@ def predict(student, data, banks, thermal, scene_index, fusion='select', steps=4
     for rotation in random_rotations(scene_index):
         matrix = rotation.T.astype(np.float32)
         view = {**data, 'coord': data['coord'] @ matrix, 'normal': data['normal'] @ matrix}
-        latent, inverse = extract(student, view, thermal)
-        features = normalize(torch.cat([student.project(part.cuda()) for part in latent.split(8192)]),dim=1)
-        vectors = features[torch.from_numpy(inverse).cuda()]
+        vectors = point_features(student, view, thermal)
         if steps:
             vectors = propagate(vectors, graph)
-        del latent, features
         if fusion == 'mean':
             total = vectors if total is None else total.add_(vectors)
         else:
             for name, bank in banks.items():
-                pairs = [(part @ bank.T).max(1) for part in vectors.split(16384)]
-                score, label = (torch.cat(parts) for parts in zip(*pairs))
+                score, label = cosine_top1(vectors, bank)
                 if name in best:
                     previous_score, previous_label = best[name]
                     take = score > previous_score
@@ -212,4 +226,12 @@ def vote_between_branches(fused, point_labels, image_ids, image_labels, graph, c
     output = fused.clone()
     output[image_ids[allowed]] = candidate[allowed]
     return output
+
+
+def select_between_branches(point_score, point_labels, image_ids, image_score, image_labels):
+    """Use the RGB-D candidate only where its cosine exceeds the winning 3D cosine."""
+    fused = point_labels.clone()
+    take = image_score > point_score[image_ids]
+    fused[image_ids[take]] = image_labels[take]
+    return fused
 

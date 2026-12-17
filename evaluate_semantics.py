@@ -10,7 +10,7 @@ from torch.nn.functional import normalize
 
 from point_transformer_v3 import PointTransformerV3
 from inference_io import ThermalGuard, counts, load_validation_scene, metrics, save_json, validation_scenes
-from semantic_inference import Student, predict, vote_between_branches, wide_graph
+from semantic_inference import Student, predict, select_between_branches, vote_between_branches, wide_graph
 
 
 @torch.inference_mode()
@@ -95,9 +95,7 @@ def main():
                                 or not torch.isfinite(image_score).all()
                                 or ((image_labels<0)|(image_labels>=int(n))).any()):
                             raise ValueError(f'{scene}: invalid RGB-D readout')
-                        fused = labels.clone()
-                        take = image_score > score[ids]
-                        fused[ids[take]] = image_labels[take]
+                        fused = select_between_branches(score, labels, ids, image_score, image_labels)
                         if branch_vote:
                             fused = vote_between_branches(fused, labels, ids, image_labels, graph, int(n))
                         variants = {'3d':labels,'rgbd3d':fused}
